@@ -144,6 +144,8 @@ async fn settings_get_put_reset_and_validation() {
     let (status, body) = json_get(app.clone(), "/api/settings").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["settings"]["trade_size_jpy"], 50_000.0);
+    assert_eq!(body["settings"]["min_trade_jpy"], 1_500.0);
+    assert_eq!(body["defaults"]["min_trade_jpy"], 1_500.0);
     assert_eq!(body["defaults"]["cooldown_ms"], 2_500);
     assert!(body["pause_reason"].is_null());
 
@@ -200,11 +202,49 @@ async fn settings_get_put_reset_and_validation() {
         app.clone(),
         "PUT",
         "/api/settings",
-        json!({ "trade_size_jpy": 100.0, "max_trade_jpy": 100.0 }),
+        json!({ "trade_size_jpy": 100.0, "max_trade_jpy": 100.0, "min_trade_jpy": 100.0 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(yen100["settings"]["trade_size_jpy"], 100.0);
+
+    let (status, bad_min) = json_send(
+        app.clone(),
+        "PUT",
+        "/api/settings",
+        json!({ "min_trade_jpy": 50.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad_min["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["field"] == "min_trade_jpy"));
+
+    let (status, bad_min_vs_size) = json_send(
+        app.clone(),
+        "PUT",
+        "/api/settings",
+        json!({ "trade_size_jpy": 1_000.0, "min_trade_jpy": 1_500.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad_min_vs_size["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["field"] == "min_trade_jpy"));
+
+    let (status, saved_min) = json_send(
+        app.clone(),
+        "PUT",
+        "/api/settings",
+        json!({ "trade_size_jpy": 50_000.0, "max_trade_jpy": 50_000.0, "min_trade_jpy": 2_000.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved_min["settings"]["min_trade_jpy"], 2_000.0);
 
     let (status, bad_loss) = json_send(
         app.clone(),
@@ -234,6 +274,7 @@ async fn settings_get_put_reset_and_validation() {
     let (status, reset) = json_send(app.clone(), "POST", "/api/settings/reset", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reset["settings"]["trade_size_jpy"], 50_000.0);
+    assert_eq!(reset["settings"]["min_trade_jpy"], 1_500.0);
     assert_eq!(reset["settings"]["fee_mode"], "TakerTaker");
 
     drop(app);

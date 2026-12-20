@@ -709,7 +709,9 @@ fn best_live_route(
         .filter(|o| {
             let hurdle =
                 (settings.min_net_bps + o.book_age_buffer_bps - o.rebalance_bonus_bps) / 100.0;
-            o.depth_ok && o.net_pct + 1e-12 >= hurdle
+            o.depth_ok
+                && o.clip_jpy() + 1e-6 >= settings.min_clip_jpy()
+                && o.net_pct + 1e-12 >= hurdle
         })
         .max_by(|a, b| {
             a.net_pct
@@ -1017,6 +1019,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("dirty.sqlite");
         let state = AppState::new(test_config(&db)).unwrap();
+        let mut settings = state.settings();
+        // ADA top-of-book qty=50 is only ~¥1,065, below the default ¥1,500 floor.
+        settings.min_trade_jpy = 100.0;
+        state.apply_settings(settings).unwrap();
         publish_cross(&state, 250_000.0, 251_000.0);
         state
             .sink()
@@ -1120,5 +1126,81 @@ mod tests {
         let dash = state.dashboard_state().await;
         let jpy: f64 = dash.portfolio.exchanges.iter().map(|e| e.jpy).sum();
         assert!((jpy - 492_000.0).abs() < 1.0);
+    }
+
+    fn thin_eth_book(exchange: Exchange, bid: f64, ask: f64, top_qty: f64) -> OrderBook {
+        OrderBook {
+            exchange,
+            pair: Pair::EthJpy,
+            bids: vec![
+                PriceLevel {
+                    price: bid,
+                    qty: top_qty,
+                },
+                PriceLevel {
+                    price: bid - 15_000.0,
+                    qty: 10.0,
+                },
+            ],
+            asks: vec![
+                PriceLevel {
+                    price: ask,
+                    qty: top_qty,
+                },
+                PriceLevel {
+                    price: ask + 10_000.0,
+                    qty: 10.0,
+                },
+            ],
+            updated_at: Utc::now(),
+            sequence: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_skips_tiny_dynamic_clip_below_min_trade_jpy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("min-trade.sqlite");
+        let state = AppState::new(test_config(&db)).unwrap();
+        let mut settings = state.settings();
+        settings.dynamic_sizing = true;
+        settings.min_trade_jpy = 1_500.0;
+        settings.cooldown_ms = 0;
+        state.apply_settings(settings).unwrap();
+
+        // ¥155 of profitable top-of-book depth on ETH/JPY.
+        state.sink().publish_book(thin_eth_book(
+            Exchange::Coincheck,
+            249_000.0,
+            250_000.0,
+            0.00062,
+        ));
+        state.sink().publish_book(thin_eth_book(
+            Exchange::GmoCoin,
+            255_000.0,
+            256_000.0,
+            0.00062,
+        ));
+        scan_once(&state).await.unwrap();
+        assert!(
+            state.opportunities().iter().all(|o| {
+                !(o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            }),
+            "engine should skip a ¥155 clip when min_trade_jpy = 1500"
+        );
+        assert!(state.trades().is_empty());
+
+        let mut lowered = state.settings();
+        lowered.min_trade_jpy = 100.0;
+        state.apply_settings(lowered).unwrap();
+        scan_once(&state).await.unwrap();
+        let route = state
+            .opportunities()
+            .into_iter()
+            .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            .expect("¥155 clip should be quoted when min_trade_jpy = 100");
+        assert!(route.trade_size_jpy + 1e-6 >= 100.0);
+        assert!(route.trade_size_jpy < 1_500.0);
+        assert!(!state.trades().is_empty());
     }
 }

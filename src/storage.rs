@@ -709,6 +709,7 @@ mod tests {
             rebalance_skew_bps: 5.0,
             hard_leg_first: true,
             book_age_buffer_bps_per_100ms: 0.5,
+            min_trade_jpy: 2_000.0,
         };
         {
             let store = Store::open(&path).unwrap();
@@ -722,5 +723,42 @@ mod tests {
         let loaded = store.load_runtime_settings().unwrap().unwrap();
         assert_eq!(loaded.settings, settings);
         assert_eq!(loaded.pause_reason.as_deref(), Some("Paused by operator"));
+        assert!((loaded.settings.min_trade_jpy - 2_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn legacy_runtime_settings_json_defaults_min_trade_jpy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-settings.sqlite");
+        {
+            let store = Store::open(&path).unwrap();
+            drop(store);
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO runtime_settings (id, settings_json, updated_at_ms)
+                 VALUES (1, ?1, 1)",
+                rusqlite::params![
+                    r#"{
+                    "trade_size_jpy": 50000.0,
+                    "min_net_bps": 0.0,
+                    "fee_mode": "TakerTaker",
+                    "binance_bnb_discount": false,
+                    "cooldown_ms": 2500,
+                    "stale_secs": 10,
+                    "paper_paused": false,
+                    "daily_max_loss_jpy": null,
+                    "start_jpy_per_exchange": 500000.0,
+                    "start_coin_jpy_per_exchange": 500000.0
+                }"#
+                ],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let loaded = store.load_runtime_settings().unwrap().unwrap();
+        assert_eq!(loaded.settings.min_trade_jpy, 1_500.0);
+        loaded.settings.validate().unwrap();
     }
 }

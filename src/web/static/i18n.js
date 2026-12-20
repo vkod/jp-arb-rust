@@ -100,6 +100,8 @@
       sectionExec: "Execution",
       tradeSize: "Trade Size ¥",
       tradeSizeHint: "M³ accepts clips down to ¥100. Live Japanese exchanges still enforce their own per-pair minimum order sizes.",
+      minTradeSize: "Min Trade Size (JPY)",
+      minTradeSizeHint: "Dynamic sizing skips clips below this notional so live venues do not reject undersized lots.",
       dynamicSizing: "Dynamic Optimal Sizing",
       rebalanceSkew: "Rebalance Skew (bps)",
       rebalanceSkewHint: "Relax the hurdle when a route improves inventory balance. 0 disables skew.",
@@ -162,6 +164,7 @@
       modeLiveLive: "LIVE ARMED · LIVE FEEDS",
       modeLiveDemo: "LIVE ARMED · DEMO FEEDS",
       errBetween: "must be between {min} and {max}",
+      errMinTradeVsSize: "must be less than or equal to trade_size_jpy ({size})",
       errDailyLoss: "must be empty (unlimited) or between 10 and 100000000",
       vwapHint: "VWAP",
     },
@@ -264,6 +267,8 @@
       sectionExec: "執行設定",
       tradeSize: "1回あたりの取引額 (円)",
       tradeSizeHint: "M³ は ¥100 からのクリップに対応します。本番では各国内取引所が銘柄ごとの最低注文数量を別途適用します。",
+      minTradeSize: "最小取引額 (JPY)",
+      minTradeSizeHint: "動的サイズ計算はこの金額未満のクリップを見送り、本番取引所の最低注文数量で拒否されないようにします。",
       dynamicSizing: "動的最適サイズ計算",
       rebalanceSkew: "リバランス優遇幅 (bps)",
       rebalanceSkewHint: "在庫バランスを改善する経路のハードルを緩めます。0 で無効です。",
@@ -326,6 +331,7 @@
       modeLiveLive: "本番稼働中 (LIVE)",
       modeLiveDemo: "本番稼働中 (LIVE) · デモ板",
       errBetween: "{min} 以上 {max} 以下で入力してください",
+      errMinTradeVsSize: "trade_size_jpy（{size}）以下で入力してください",
       errDailyLoss: "空欄（無制限）または 10 以上 100000000 以下で入力してください",
       vwapHint: "出来高加重平均価格",
     },
@@ -371,6 +377,9 @@
 
     let m = src.match(/^must be between (.+) and (.+)$/);
     if (m) return `${m[1]} 以上 ${m[2]} 以下で入力してください`;
+
+    m = src.match(/^must be less than or equal to trade_size_jpy \((.+)\)$/);
+    if (m) return `trade_size_jpy（${m[1]}）以下で入力してください`;
 
     m = src.match(/^invalid JSON: (.+)$/);
     if (m) return `JSONが不正です: ${m[1]}`;

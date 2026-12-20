@@ -31,6 +31,7 @@ let uiLang = "en";
 
 const LIMITS = {
   trade_size_jpy: [100, 10000000],
+  min_trade_jpy: [100, 10000000],
   min_net_bps: [-100, 1000],
   cooldown_ms: [0, 600000],
   stale_secs: [1, 300],
@@ -413,6 +414,7 @@ function renderPause(state) {
 function fillSettingsForm(settings) {
   if (!settings) return;
   $("set-trade-size").value = settings.trade_size_jpy;
+  $("set-min-trade").value = settings.min_trade_jpy ?? 1500;
   $("set-min-net").value = settings.min_net_bps;
   $("set-bnb").checked = !!settings.binance_bnb_discount;
   $("set-max-loss").value = settings.daily_max_loss_jpy == null ? "" : settings.daily_max_loss_jpy;
@@ -448,6 +450,7 @@ function readSettingsForm() {
   const maxLossRaw = $("set-max-loss").value.trim();
   return {
     trade_size_jpy: Number($("set-trade-size").value),
+    min_trade_jpy: Number($("set-min-trade").value),
     min_net_bps: Number($("set-min-net").value),
     fee_mode: draftFeeMode,
     binance_bnb_discount: $("set-bnb").checked,
@@ -475,6 +478,11 @@ function validateClient(settings) {
     }
   };
   checkRange("trade_size_jpy", settings.trade_size_jpy, false);
+  checkRange("min_trade_jpy", settings.min_trade_jpy, false);
+  if (Number.isFinite(settings.min_trade_jpy) && Number.isFinite(settings.trade_size_jpy)
+      && settings.min_trade_jpy > settings.trade_size_jpy) {
+    errors.push({ field: "min_trade_jpy", message: t("errMinTradeVsSize", { size: settings.trade_size_jpy }) });
+  }
   checkRange("min_net_bps", settings.min_net_bps, false);
   checkRange("cooldown_ms", settings.cooldown_ms, true);
   checkRange("stale_secs", settings.stale_secs, true);

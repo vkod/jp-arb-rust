@@ -225,6 +225,11 @@
           <small class="hint" data-i18n="tradeSizeHint">M³ accepts clips down to ¥100. Live Japanese exchanges still enforce their own per-pair minimum order sizes.</small>
           <small class="err" data-err="trade_size_jpy"></small>
         </label>
+        <label><span data-i18n="minTradeSize">Min Trade Size (JPY)</span>
+          <input id="set-min-trade" name="min_trade_jpy" type="number" min="100" max="10000000" step="100">
+          <small class="hint" data-i18n="minTradeSizeHint">Dynamic sizing skips clips below this notional so live venues do not reject undersized lots.</small>
+          <small class="err" data-err="min_trade_jpy"></small>
+        </label>
         <label class="check">
           <input id="set-dynamic-sizing" name="dynamic_sizing" type="checkbox">
           <span data-i18n="dynamicSizing">Dynamic Optimal Sizing</span>

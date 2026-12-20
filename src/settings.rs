@@ -22,6 +22,8 @@ pub const TRADE_SIZE_JPY_MIN: f64 = 100.0;
 pub const TRADE_SIZE_JPY_MAX: f64 = 10_000_000.0;
 /// Smallest clip the dynamic sizer will emit.
 pub const MIN_CLIP_JPY: f64 = 100.0;
+/// Default minimum notional floor applied after dynamic sizing.
+pub const DEFAULT_MIN_TRADE_JPY: f64 = 1_500.0;
 /// Lowest paper-trade hurdle, in basis points.
 pub const MIN_NET_BPS_MIN: f64 = -100.0;
 /// Highest paper-trade hurdle, in basis points.
@@ -79,6 +81,10 @@ fn default_book_age_buffer_bps_per_100ms() -> f64 {
     0.5
 }
 
+fn default_min_trade_jpy() -> f64 {
+    DEFAULT_MIN_TRADE_JPY
+}
+
 /// Live trading / risk parameters shared by the scanner, paper trader, and UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeSettings {
@@ -120,6 +126,12 @@ pub struct RuntimeSettings {
     /// Extra hurdle in bps for every 100 ms of book age.
     #[serde(default = "default_book_age_buffer_bps_per_100ms")]
     pub book_age_buffer_bps_per_100ms: f64,
+    /// Minimum JPY notional the scanner will quote or execute.
+    /// Dynamic sizing skips clips below this floor so live venues do not
+    /// reject undersized lots. Existing SQLite JSON without this field
+    /// deserializes as [`DEFAULT_MIN_TRADE_JPY`].
+    #[serde(default = "default_min_trade_jpy")]
+    pub min_trade_jpy: f64,
 }
 
 impl Default for RuntimeSettings {
@@ -141,6 +153,7 @@ impl Default for RuntimeSettings {
             rebalance_skew_bps: 5.0,
             hard_leg_first: true,
             book_age_buffer_bps_per_100ms: 0.5,
+            min_trade_jpy: DEFAULT_MIN_TRADE_JPY,
         }
     }
 }
@@ -165,6 +178,16 @@ impl RuntimeSettings {
             rebalance_skew_bps: 5.0,
             hard_leg_first: true,
             book_age_buffer_bps_per_100ms: 0.5,
+            min_trade_jpy: DEFAULT_MIN_TRADE_JPY,
+        }
+    }
+
+    /// Effective clip floor: the user minimum, never below [`MIN_CLIP_JPY`].
+    pub fn min_clip_jpy(&self) -> f64 {
+        if self.min_trade_jpy.is_finite() {
+            self.min_trade_jpy.max(MIN_CLIP_JPY)
+        } else {
+            MIN_CLIP_JPY
         }
     }
 
@@ -294,6 +317,25 @@ impl RuntimeSettings {
             BOOK_AGE_BUFFER_BPS_MIN,
             BOOK_AGE_BUFFER_BPS_MAX,
         );
+        check_f64(
+            &mut errors,
+            "min_trade_jpy",
+            self.min_trade_jpy,
+            MIN_CLIP_JPY,
+            TRADE_SIZE_JPY_MAX,
+        );
+        if self.min_trade_jpy.is_finite()
+            && self.trade_size_jpy.is_finite()
+            && self.min_trade_jpy > self.trade_size_jpy
+        {
+            errors.push(
+                "min_trade_jpy",
+                format!(
+                    "must be less than or equal to trade_size_jpy ({})",
+                    self.trade_size_jpy
+                ),
+            );
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -540,6 +582,12 @@ pub fn parse_settings_update(
             None => errors.push("book_age_buffer_bps_per_100ms", "must be a number".into()),
         }
     }
+    if let Some(v) = obj.get("min_trade_jpy") {
+        match as_f64(v) {
+            Some(n) => next.min_trade_jpy = n,
+            None => errors.push("min_trade_jpy", "must be a number".into()),
+        }
+    }
 
     if !errors.is_empty() {
         return Err(errors);
@@ -611,7 +659,69 @@ mod tests {
         assert_eq!(d.rebalance_skew_bps, 5.0);
         assert!(d.hard_leg_first);
         assert_eq!(d.book_age_buffer_bps_per_100ms, 0.5);
+        assert_eq!(d.min_trade_jpy, 1_500.0);
         d.validate().unwrap();
+    }
+
+    #[test]
+    fn missing_min_trade_jpy_deserializes_to_default() {
+        let json = json!({
+            "trade_size_jpy": 50_000.0,
+            "min_net_bps": 0.0,
+            "fee_mode": "TakerTaker",
+            "binance_bnb_discount": false,
+            "cooldown_ms": 2500,
+            "stale_secs": 10,
+            "paper_paused": false,
+            "daily_max_loss_jpy": null,
+            "start_jpy_per_exchange": 500_000.0,
+            "start_coin_jpy_per_exchange": 500_000.0
+        });
+        let parsed: RuntimeSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.min_trade_jpy, 1_500.0);
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_min_trade_jpy_below_floor_or_above_trade_size() {
+        let too_small = RuntimeSettings {
+            min_trade_jpy: 99.0,
+            ..RuntimeSettings::default()
+        };
+        let err = too_small.validate().unwrap_err();
+        assert!(err.errors.iter().any(|e| e.field == "min_trade_jpy"));
+
+        let nan = RuntimeSettings {
+            min_trade_jpy: f64::NAN,
+            ..RuntimeSettings::default()
+        };
+        assert!(nan.validate().is_err());
+
+        let above_clip = RuntimeSettings {
+            trade_size_jpy: 1_000.0,
+            min_trade_jpy: 1_500.0,
+            ..RuntimeSettings::default()
+        };
+        let err = above_clip.validate().unwrap_err();
+        assert!(err
+            .errors
+            .iter()
+            .any(|e| { e.field == "min_trade_jpy" && e.message.contains("trade_size_jpy") }));
+
+        let ok = RuntimeSettings {
+            trade_size_jpy: 1_500.0,
+            min_trade_jpy: 1_500.0,
+            ..RuntimeSettings::default()
+        };
+        ok.validate().unwrap();
+
+        let floor = RuntimeSettings {
+            trade_size_jpy: 100.0,
+            min_trade_jpy: 100.0,
+            max_trade_jpy: 100.0,
+            ..RuntimeSettings::default()
+        };
+        floor.validate().unwrap();
     }
 
     #[test]
@@ -628,6 +738,7 @@ mod tests {
     fn accepts_yen_100_clips_and_rejects_yen_99() {
         let ok = RuntimeSettings {
             trade_size_jpy: 100.0,
+            min_trade_jpy: 100.0,
             max_trade_jpy: 100.0,
             start_jpy_per_exchange: 100.0,
             start_coin_jpy_per_exchange: 1_000.0,
@@ -757,5 +868,20 @@ mod tests {
         assert_eq!(next.min_net_bps, 12.5);
         assert!(next.paper_paused);
         assert_eq!(next.trade_size_jpy, current.trade_size_jpy);
+        assert_eq!(next.min_trade_jpy, current.min_trade_jpy);
+    }
+
+    #[test]
+    fn parse_update_rejects_min_trade_above_clip() {
+        let current = RuntimeSettings::default();
+        let err = parse_settings_update(
+            &json!({"trade_size_jpy": 1_000.0, "min_trade_jpy": 1_500.0}),
+            &current,
+        )
+        .unwrap_err();
+        assert!(err.errors.iter().any(|e| e.field == "min_trade_jpy"));
+
+        let err = parse_settings_update(&json!({"min_trade_jpy": 50.0}), &current).unwrap_err();
+        assert!(err.errors.iter().any(|e| e.field == "min_trade_jpy"));
     }
 }

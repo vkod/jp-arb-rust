@@ -209,6 +209,7 @@ fn quote_route(
     let effective_min_net_bps = settings.min_net_bps + age_buffer - bonus;
 
     let ceiling = settings.trade_size_jpy;
+    let floor = settings.min_clip_jpy();
     let fixed = quote_fixed(buy_book, sell_book, ceiling, buy_fee, sell_fee)?;
 
     let mut chosen = fixed;
@@ -225,14 +226,23 @@ fn quote_route(
             // Prefer a smaller clip when later depth turns the configured size
             // into a worse (or negative) round-trip. Keep the fixed clip for
             // negative / watch quotes when shrinking does not improve net JPY.
-            if optimal.trade_size_jpy + 1e-6 >= MIN_CLIP_JPY
-                && optimal.trade_size_jpy + 1e-6 < fixed.trade_size_jpy
+            if optimal.trade_size_jpy + 1e-6 < fixed.trade_size_jpy
                 && optimal.net_jpy > fixed.net_jpy
             {
+                // A profitable dust clip below the operator floor is not
+                // executable on live venues; skip the route instead of
+                // quoting a size the exchange would reject.
+                if optimal.trade_size_jpy + 1e-6 < floor {
+                    return None;
+                }
                 chosen = optimal;
                 dynamically_sized = true;
             }
         }
+    }
+
+    if chosen.trade_size_jpy + 1e-6 < floor {
+        return None;
     }
 
     Some(SpreadOpportunity {
@@ -440,6 +450,8 @@ mod tests {
             dynamic_sizing: false,
             rebalance_skew_bps: 0.0,
             book_age_buffer_bps_per_100ms: 0.0,
+            // Cheap alts with qty=50 can fill less than the ¥1,500 default floor.
+            min_trade_jpy: 100.0,
             ..RuntimeSettings::default()
         }
     }
@@ -724,6 +736,8 @@ mod tests {
 
         let mut dynamic = fixed.clone();
         dynamic.dynamic_sizing = true;
+        // Top of book is only ¥500; keep the floor below that clip.
+        dynamic.min_trade_jpy = 100.0;
         let dyn_opps = scan_opportunities(&books, &dynamic, now);
         let dyn_route = dyn_opps
             .iter()
@@ -959,5 +973,81 @@ mod tests {
         let opps = scan_opportunities_for(&books, &cfg(), now, Some(&dirty), None);
         assert!(opps.iter().all(|o| o.pair == Pair::EthJpy));
         assert!(!opps.is_empty());
+    }
+
+    #[test]
+    fn dynamic_sizing_skips_tiny_clip_below_min_trade_jpy() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 3, 0, 0).unwrap();
+        // Top of book is a fat edge worth only ¥155; later depth inverts.
+        let buy = OrderBook {
+            exchange: Exchange::Coincheck,
+            pair: Pair::EthJpy,
+            bids: vec![PriceLevel {
+                price: 249_000.0,
+                qty: 10.0,
+            }],
+            asks: vec![
+                PriceLevel {
+                    price: 250_000.0,
+                    qty: 0.00062, // ¥155
+                },
+                PriceLevel {
+                    price: 260_000.0,
+                    qty: 10.0,
+                },
+            ],
+            updated_at: now,
+            sequence: None,
+        };
+        let sell = OrderBook {
+            exchange: Exchange::GmoCoin,
+            pair: Pair::EthJpy,
+            bids: vec![
+                PriceLevel {
+                    price: 255_000.0,
+                    qty: 0.00062,
+                },
+                PriceLevel {
+                    price: 240_000.0,
+                    qty: 10.0,
+                },
+            ],
+            asks: vec![PriceLevel {
+                price: 256_000.0,
+                qty: 10.0,
+            }],
+            updated_at: now,
+            sequence: None,
+        };
+        let mut books = HashMap::new();
+        books.insert((Exchange::Coincheck, Pair::EthJpy), Arc::new(buy));
+        books.insert((Exchange::GmoCoin, Pair::EthJpy), Arc::new(sell));
+
+        let mut settings = cfg();
+        settings.trade_size_jpy = 50_000.0;
+        settings.dynamic_sizing = true;
+        settings.min_trade_jpy = 1_500.0;
+        let skipped = scan_opportunities(&books, &settings, now);
+        assert!(
+            skipped.iter().all(|o| {
+                !(o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            }),
+            "¥155 clip should be skipped when min_trade_jpy = 1500"
+        );
+
+        settings.min_trade_jpy = 100.0;
+        let accepted = scan_opportunities(&books, &settings, now);
+        let route = accepted
+            .iter()
+            .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            .expect("¥155 clip should be accepted when min_trade_jpy = 100");
+        assert!(route.dynamically_sized);
+        assert!(
+            (route.trade_size_jpy - 155.0).abs() < 1.0,
+            "expected ~¥155 clip, got {}",
+            route.trade_size_jpy
+        );
+        assert!(route.net_jpy > 0.0);
+        assert!(route.depth_ok);
     }
 }
