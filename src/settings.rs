@@ -17,9 +17,11 @@ use serde_json::Value;
 use std::fmt;
 
 /// Inclusive validation bounds for numeric runtime settings.
-pub const TRADE_SIZE_JPY_MIN: f64 = 1_000.0;
+pub const TRADE_SIZE_JPY_MIN: f64 = 100.0;
 /// Maximum clip size accepted by the live controls.
 pub const TRADE_SIZE_JPY_MAX: f64 = 10_000_000.0;
+/// Smallest clip the dynamic sizer will emit.
+pub const MIN_CLIP_JPY: f64 = 100.0;
 /// Lowest paper-trade hurdle, in basis points.
 pub const MIN_NET_BPS_MIN: f64 = -100.0;
 /// Highest paper-trade hurdle, in basis points.
@@ -33,9 +35,21 @@ pub const STALE_SECS_MAX: u64 = 300;
 /// Maximum starting cash or coin mark per exchange.
 pub const START_CAPITAL_MAX: f64 = 100_000_000.0;
 /// Hard floor for the live per-trade JPY cap.
-pub const MAX_TRADE_JPY_MIN: f64 = 1_000.0;
+pub const MAX_TRADE_JPY_MIN: f64 = 100.0;
 /// Hard ceiling for the live per-trade JPY cap.
 pub const MAX_TRADE_JPY_MAX: f64 = 5_000_000.0;
+/// Lowest daily max-loss cap when a cap is set.
+pub const DAILY_MAX_LOSS_JPY_MIN: f64 = 10.0;
+/// Highest daily max-loss cap when a cap is set.
+pub const DAILY_MAX_LOSS_JPY_MAX: f64 = 100_000_000.0;
+/// Lowest inventory-skew relaxation.
+pub const REBALANCE_SKEW_BPS_MIN: f64 = 0.0;
+/// Highest inventory-skew relaxation.
+pub const REBALANCE_SKEW_BPS_MAX: f64 = 50.0;
+/// Lowest book-age safety buffer.
+pub const BOOK_AGE_BUFFER_BPS_MIN: f64 = 0.0;
+/// Highest book-age safety buffer.
+pub const BOOK_AGE_BUFFER_BPS_MAX: f64 = 20.0;
 /// Lowest consecutive-error circuit-breaker threshold.
 pub const MAX_CONSECUTIVE_ERRORS_MIN: u32 = 1;
 /// Highest consecutive-error circuit-breaker threshold.
@@ -47,6 +61,22 @@ fn default_max_trade_jpy() -> f64 {
 
 fn default_max_consecutive_errors() -> u32 {
     3
+}
+
+fn default_dynamic_sizing() -> bool {
+    true
+}
+
+fn default_rebalance_skew_bps() -> f64 {
+    5.0
+}
+
+fn default_hard_leg_first() -> bool {
+    true
+}
+
+fn default_book_age_buffer_bps_per_100ms() -> f64 {
+    0.5
 }
 
 /// Live trading / risk parameters shared by the scanner, paper trader, and UI.
@@ -78,6 +108,18 @@ pub struct RuntimeSettings {
     /// Consecutive exchange-error circuit breaker for live execution.
     #[serde(default = "default_max_consecutive_errors")]
     pub max_consecutive_errors: u32,
+    /// Walk books for an optimal clip up to `trade_size_jpy`.
+    #[serde(default = "default_dynamic_sizing")]
+    pub dynamic_sizing: bool,
+    /// Max hurdle relaxation (bps) when a route rebalances inventory. `0` disables skew.
+    #[serde(default = "default_rebalance_skew_bps")]
+    pub rebalance_skew_bps: f64,
+    /// Submit the thinner / slower live leg first as IOC.
+    #[serde(default = "default_hard_leg_first")]
+    pub hard_leg_first: bool,
+    /// Extra hurdle in bps for every 100 ms of book age.
+    #[serde(default = "default_book_age_buffer_bps_per_100ms")]
+    pub book_age_buffer_bps_per_100ms: f64,
 }
 
 impl Default for RuntimeSettings {
@@ -95,6 +137,10 @@ impl Default for RuntimeSettings {
             start_coin_jpy_per_exchange: 500_000.0,
             max_trade_jpy: 50_000.0,
             max_consecutive_errors: 3,
+            dynamic_sizing: true,
+            rebalance_skew_bps: 5.0,
+            hard_leg_first: true,
+            book_age_buffer_bps_per_100ms: 0.5,
         }
     }
 }
@@ -115,6 +161,10 @@ impl RuntimeSettings {
             start_coin_jpy_per_exchange: config.start_coin_jpy_per_exchange,
             max_trade_jpy: 50_000.0,
             max_consecutive_errors: 3,
+            dynamic_sizing: true,
+            rebalance_skew_bps: 5.0,
+            hard_leg_first: true,
+            book_age_buffer_bps_per_100ms: 0.5,
         }
     }
 
@@ -205,12 +255,13 @@ impl RuntimeSettings {
             START_CAPITAL_MAX,
         );
         if let Some(cap) = self.daily_max_loss_jpy {
-            if !cap.is_finite() || cap <= 0.0 {
-                errors.push(
-                    "daily_max_loss_jpy",
-                    "must be empty (unlimited) or a positive JPY amount".into(),
-                );
-            }
+            check_f64(
+                &mut errors,
+                "daily_max_loss_jpy",
+                cap,
+                DAILY_MAX_LOSS_JPY_MIN,
+                DAILY_MAX_LOSS_JPY_MAX,
+            );
         }
         check_f64(
             &mut errors,
@@ -229,6 +280,20 @@ impl RuntimeSettings {
                 ),
             );
         }
+        check_f64(
+            &mut errors,
+            "rebalance_skew_bps",
+            self.rebalance_skew_bps,
+            REBALANCE_SKEW_BPS_MIN,
+            REBALANCE_SKEW_BPS_MAX,
+        );
+        check_f64(
+            &mut errors,
+            "book_age_buffer_bps_per_100ms",
+            self.book_age_buffer_bps_per_100ms,
+            BOOK_AGE_BUFFER_BPS_MIN,
+            BOOK_AGE_BUFFER_BPS_MAX,
+        );
         if errors.is_empty() {
             Ok(())
         } else {
@@ -451,6 +516,30 @@ pub fn parse_settings_update(
             ),
         }
     }
+    if let Some(v) = obj.get("dynamic_sizing") {
+        match v.as_bool() {
+            Some(b) => next.dynamic_sizing = b,
+            None => errors.push("dynamic_sizing", "must be a boolean".into()),
+        }
+    }
+    if let Some(v) = obj.get("rebalance_skew_bps") {
+        match as_f64(v) {
+            Some(n) => next.rebalance_skew_bps = n,
+            None => errors.push("rebalance_skew_bps", "must be a number".into()),
+        }
+    }
+    if let Some(v) = obj.get("hard_leg_first") {
+        match v.as_bool() {
+            Some(b) => next.hard_leg_first = b,
+            None => errors.push("hard_leg_first", "must be a boolean".into()),
+        }
+    }
+    if let Some(v) = obj.get("book_age_buffer_bps_per_100ms") {
+        match as_f64(v) {
+            Some(n) => next.book_age_buffer_bps_per_100ms = n,
+            None => errors.push("book_age_buffer_bps_per_100ms", "must be a number".into()),
+        }
+    }
 
     if !errors.is_empty() {
         return Err(errors);
@@ -518,6 +607,10 @@ mod tests {
         assert_eq!(d.start_coin_jpy_per_exchange, 500_000.0);
         assert_eq!(d.max_trade_jpy, 50_000.0);
         assert_eq!(d.max_consecutive_errors, 3);
+        assert!(d.dynamic_sizing);
+        assert_eq!(d.rebalance_skew_bps, 5.0);
+        assert!(d.hard_leg_first);
+        assert_eq!(d.book_age_buffer_bps_per_100ms, 0.5);
         d.validate().unwrap();
     }
 
@@ -532,12 +625,44 @@ mod tests {
     }
 
     #[test]
+    fn accepts_yen_100_clips_and_rejects_yen_99() {
+        let ok = RuntimeSettings {
+            trade_size_jpy: 100.0,
+            max_trade_jpy: 100.0,
+            start_jpy_per_exchange: 100.0,
+            start_coin_jpy_per_exchange: 1_000.0,
+            daily_max_loss_jpy: Some(10.0),
+            ..RuntimeSettings::default()
+        };
+        ok.validate().unwrap();
+
+        let too_small = RuntimeSettings {
+            trade_size_jpy: 99.0,
+            ..RuntimeSettings::default()
+        };
+        let err = too_small.validate().unwrap_err();
+        assert!(err.errors.iter().any(|e| e.field == "trade_size_jpy"));
+
+        let max_too_small = RuntimeSettings {
+            max_trade_jpy: 99.0,
+            ..RuntimeSettings::default()
+        };
+        let err = max_too_small.validate().unwrap_err();
+        assert!(err.errors.iter().any(|e| e.field == "max_trade_jpy"));
+    }
+
+    #[test]
     fn rejects_non_positive_daily_cap() {
         let zero = RuntimeSettings {
             daily_max_loss_jpy: Some(0.0),
             ..RuntimeSettings::default()
         };
         assert!(zero.validate().is_err());
+        let too_small = RuntimeSettings {
+            daily_max_loss_jpy: Some(9.0),
+            ..RuntimeSettings::default()
+        };
+        assert!(too_small.validate().is_err());
         let negative = RuntimeSettings {
             daily_max_loss_jpy: Some(-5.0),
             ..RuntimeSettings::default()
@@ -545,6 +670,33 @@ mod tests {
         assert!(negative.validate().is_err());
         let ok = RuntimeSettings {
             daily_max_loss_jpy: Some(10_000.0),
+            ..RuntimeSettings::default()
+        };
+        ok.validate().unwrap();
+        let floor = RuntimeSettings {
+            daily_max_loss_jpy: Some(10.0),
+            ..RuntimeSettings::default()
+        };
+        floor.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_out_of_range_phase3_controls() {
+        let skew = RuntimeSettings {
+            rebalance_skew_bps: 51.0,
+            ..RuntimeSettings::default()
+        };
+        assert!(skew.validate().is_err());
+        let buffer = RuntimeSettings {
+            book_age_buffer_bps_per_100ms: 21.0,
+            ..RuntimeSettings::default()
+        };
+        assert!(buffer.validate().is_err());
+        let ok = RuntimeSettings {
+            rebalance_skew_bps: 0.0,
+            book_age_buffer_bps_per_100ms: 0.0,
+            dynamic_sizing: false,
+            hard_leg_first: false,
             ..RuntimeSettings::default()
         };
         ok.validate().unwrap();

@@ -41,8 +41,8 @@ impl ExchangeFeed for BinanceFeed {
 
 async fn run_binance(sink: BookSink) -> Result<()> {
     bootstrap_rest(&sink).await;
-    let streams = Pair::ALL
-        .iter()
+    let streams = Exchange::BinanceJapan
+        .supported_pairs()
         .map(|p| format!("{}@depth20@100ms", p.binance_symbol().to_lowercase()))
         .collect::<Vec<_>>()
         .join("/");
@@ -121,7 +121,7 @@ fn apply_depth(pair: Pair, data: &Value, sink: &BookSink) -> Result<()> {
 
 async fn bootstrap_rest(sink: &BookSink) {
     let client = http_client();
-    for pair in Pair::ALL {
+    for pair in Exchange::BinanceJapan.supported_pairs() {
         if let Err(err) = fetch_rest_book(&client, pair, sink).await {
             warn!(%pair, error = %err, "Binance REST bootstrap failed");
         }
@@ -132,7 +132,7 @@ async fn rest_poll_loop(sink: &BookSink) -> Result<()> {
     let client = http_client();
     sink.set_connected(Exchange::BinanceJapan, true, None);
     loop {
-        for pair in Pair::ALL {
+        for pair in Exchange::BinanceJapan.supported_pairs() {
             if let Err(err) = fetch_rest_book(&client, pair, sink).await {
                 warn!(%pair, error = %err, "Binance REST poll failed");
             }

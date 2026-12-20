@@ -109,7 +109,8 @@ html[lang="ja"] .top{height:auto;min-height:60px;flex-wrap:wrap;gap:10px;padding
 .ph .right{margin-left:auto;display:flex;gap:6px;align-items:center}
 .bar-indigo{border-top:3px solid #6366F1}
 .bar-slate{border-top:3px solid #38BDF8}
-.tabs{display:flex;gap:6px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+#pair-tabs{max-width:min(640px,100%);overflow-x:auto;flex-wrap:wrap;justify-content:flex-end}
 .tab{padding:4px 10px;border-radius:6px;font-size:12px;font-weight:700;background:#1E293B;color:#CBD5E1;border:0;cursor:pointer}
 .tab.on{background:#4F46E5;color:#fff}
 .btn{padding:4px 10px;border-radius:6px;font-size:11px;font-weight:700;background:#1E293B;color:#CBD5E1;border:1px solid #334155;cursor:pointer}

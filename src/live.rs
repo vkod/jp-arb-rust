@@ -15,9 +15,10 @@ use crate::credentials::CredentialStore;
 use crate::execution::{
     build_venues, ExecutionVenue, LiveOrderType, OrderAck, OrderRequest, OrderSide, VenueBalances,
 };
+use crate::orderbook::visible_qty;
 use crate::settings::RuntimeSettings;
 use crate::storage::Store;
-use crate::types::{Exchange, Pair, SpreadOpportunity};
+use crate::types::{Exchange, OrderBook, Pair, SpreadOpportunity};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
@@ -48,6 +49,8 @@ pub enum LiveOutcome {
     Rejected,
     /// Transport / timeout / unexpected error.
     Error,
+    /// Hard-leg-first IOC expired or filled zero; Leg 2 was never sent.
+    SkippedNoFill,
 }
 
 impl LiveOutcome {
@@ -58,6 +61,7 @@ impl LiveOutcome {
             LiveOutcome::UnhedgedLeg => "UNHEDGED_LEG",
             LiveOutcome::Rejected => "REJECTED",
             LiveOutcome::Error => "ERROR",
+            LiveOutcome::SkippedNoFill => "SKIPPED_NO_FILL",
         }
     }
 
@@ -67,9 +71,19 @@ impl LiveOutcome {
             "FILLED" => LiveOutcome::Filled,
             "UNHEDGED_LEG" => LiveOutcome::UnhedgedLeg,
             "REJECTED" => LiveOutcome::Rejected,
+            "SKIPPED_NO_FILL" => LiveOutcome::SkippedNoFill,
             _ => LiveOutcome::Error,
         }
     }
+}
+
+/// Books and venue latency used to score hard-leg-first execution.
+#[derive(Debug, Clone, Default)]
+pub struct LiveExecContext {
+    /// Latest books keyed by venue × pair.
+    pub books: HashMap<(Exchange, Pair), Arc<OrderBook>>,
+    /// Recent feed latency per venue, in milliseconds.
+    pub latency_ms: HashMap<Exchange, u64>,
 }
 
 /// One audited live round-trip.
@@ -379,10 +393,12 @@ impl LiveController {
         if !opp.depth_ok {
             return Ok(None);
         }
-        if opp.net_pct + 1e-12 < settings.min_net_pct() {
+        let hurdle_pct =
+            (settings.min_net_bps + opp.book_age_buffer_bps - opp.rebalance_bonus_bps) / 100.0;
+        if opp.net_pct + 1e-12 < hurdle_pct {
             return Ok(None);
         }
-        if opp.trade_size_jpy - 1e-6 > settings.max_trade_jpy {
+        if opp.clip_jpy() - 1e-6 > settings.max_trade_jpy {
             return Ok(None);
         }
 
@@ -406,7 +422,7 @@ impl LiveController {
             return Ok(None);
         }
 
-        let execution = self.execute_round_trip(opp).await;
+        let execution = self.execute_round_trip(opp, settings, None).await;
         self.inner.cooldowns.write().insert(key, Utc::now());
         self.record_execution(&execution, settings).await?;
         self.sync_balances().await;
@@ -444,11 +460,65 @@ impl LiveController {
             .as_ref()
             .map(|b| b.free_coin(opp.pair.base()))
             .unwrap_or(0.0);
-        let need_jpy = settings.live_trade_size_jpy() * 1.01;
+        let need_jpy = opp.clip_jpy().min(settings.live_trade_size_jpy()) * 1.01;
         buy_jpy + 1e-6 >= need_jpy && sell_coin + 1e-12 >= opp.qty
     }
 
-    async fn execute_round_trip(&self, opp: &SpreadOpportunity) -> LiveExecution {
+    /// Attempt a live round-trip with book / latency context for hard-leg scoring.
+    pub async fn try_execute_with(
+        &self,
+        opp: &SpreadOpportunity,
+        settings: &RuntimeSettings,
+        ctx: Option<&LiveExecContext>,
+    ) -> Result<Option<LiveExecution>> {
+        if !self.is_armed() {
+            return Ok(None);
+        }
+        if !opp.depth_ok {
+            return Ok(None);
+        }
+        let hurdle_pct =
+            (settings.min_net_bps + opp.book_age_buffer_bps - opp.rebalance_bonus_bps) / 100.0;
+        if opp.net_pct + 1e-12 < hurdle_pct {
+            return Ok(None);
+        }
+        if opp.clip_jpy() - 1e-6 > settings.max_trade_jpy {
+            return Ok(None);
+        }
+
+        let key = opp.route_key();
+        {
+            let cds = self.inner.cooldowns.read();
+            if let Some(last) = cds.get(&key) {
+                let elapsed = Utc::now().signed_duration_since(*last);
+                if elapsed.num_milliseconds() < settings.cooldown_ms as i64 {
+                    return Ok(None);
+                }
+            }
+        }
+
+        if !self.route_eligible(opp, settings).await {
+            return Ok(None);
+        }
+
+        let _guard = self.inner.exec_lock.lock().await;
+        if !self.is_armed() {
+            return Ok(None);
+        }
+
+        let execution = self.execute_round_trip(opp, settings, ctx).await;
+        self.inner.cooldowns.write().insert(key, Utc::now());
+        self.record_execution(&execution, settings).await?;
+        self.sync_balances().await;
+        Ok(Some(execution))
+    }
+
+    async fn execute_round_trip(
+        &self,
+        opp: &SpreadOpportunity,
+        settings: &RuntimeSettings,
+        ctx: Option<&LiveExecContext>,
+    ) -> LiveExecution {
         let buy_venue = self.inner.venues.get(&opp.buy_exchange).cloned();
         let sell_venue = self.inner.venues.get(&opp.sell_exchange).cloned();
         let ts = Utc::now();
@@ -491,9 +561,21 @@ impl LiveController {
             order_type: LiveOrderType::LimitIoc,
         };
 
-        let buy_fut = place_with_timeout(buy_venue.clone(), buy_req);
-        let sell_fut = place_with_timeout(sell_venue.clone(), sell_req);
-        let (buy_res, sell_res) = tokio::join!(buy_fut, sell_fut);
+        let (buy_res, sell_res) = if settings.hard_leg_first {
+            self.execute_hard_leg_first(
+                opp,
+                buy_venue.clone(),
+                sell_venue.clone(),
+                buy_req,
+                sell_req,
+                ctx,
+            )
+            .await
+        } else {
+            let buy_fut = place_with_timeout(buy_venue.clone(), buy_req);
+            let sell_fut = place_with_timeout(sell_venue.clone(), sell_req);
+            tokio::join!(buy_fut, sell_fut)
+        };
 
         if let Ok(ack) = &buy_res {
             self.track_if_open(ack);
@@ -506,11 +588,34 @@ impl LiveController {
         let sell_filled = sell_res.as_ref().map(|a| a.filled_qty).unwrap_or(0.0);
         let buy_has = buy_filled > 1e-12;
         let sell_has = sell_filled > 1e-12;
-        let both_filled = buy_res.as_ref().map(|a| a.is_filled()).unwrap_or(false)
-            && sell_res.as_ref().map(|a| a.is_filled()).unwrap_or(false);
+        let matched_qty = buy_filled.min(sell_filled);
+        let both_filled = if settings.hard_leg_first {
+            buy_has
+                && sell_has
+                && (buy_filled - sell_filled).abs() <= matched_qty.max(1e-12) * 0.01 + 1e-12
+        } else {
+            buy_res.as_ref().map(|a| a.is_filled()).unwrap_or(false)
+                && sell_res.as_ref().map(|a| a.is_filled()).unwrap_or(false)
+        };
 
         let (outcome, error_detail) = if both_filled {
             (LiveOutcome::Filled, None)
+        } else if settings.hard_leg_first && !buy_has && !sell_has {
+            if buy_res.is_err() || sell_res.is_err() {
+                (
+                    LiveOutcome::Error,
+                    Some(format!(
+                        "hard-leg-first aborted with zero fill: buy={} sell={}",
+                        err_text(&buy_res),
+                        err_text(&sell_res)
+                    )),
+                )
+            } else {
+                (
+                    LiveOutcome::SkippedNoFill,
+                    Some("hard-leg-first IOC filled 0; second leg not sent".into()),
+                )
+            }
         } else if buy_has ^ sell_has || (buy_has && sell_has && !both_filled) {
             (
                 LiveOutcome::UnhedgedLeg,
@@ -546,8 +651,7 @@ impl LiveController {
         let buy_avg = buy_res.as_ref().map(|a| a.avg_price).unwrap_or(0.0);
         let sell_avg = sell_res.as_ref().map(|a| a.avg_price).unwrap_or(0.0);
         let pnl = if outcome == LiveOutcome::Filled {
-            let qty = buy_filled.min(sell_filled);
-            qty * sell_avg - qty * buy_avg
+            matched_qty * sell_avg - matched_qty * buy_avg
         } else {
             0.0
         };
@@ -618,6 +722,10 @@ impl LiveController {
                 *self.inner.unhedged_alert.write() = Some(alert.clone());
                 self.disarm(alert);
             }
+            LiveOutcome::SkippedNoFill => {
+                // Zero fill on the first IOC is a clean skip: no unhedged risk
+                // and no auto-disarm.
+            }
             LiveOutcome::Rejected | LiveOutcome::Error => {
                 let n = self.inner.consecutive_errors.fetch_add(1, Ordering::SeqCst) + 1;
                 if n >= settings.max_consecutive_errors {
@@ -632,7 +740,7 @@ impl LiveController {
     }
 
     fn track_if_open(&self, ack: &OrderAck) {
-        if ack.is_filled() {
+        if ack.is_filled() || ack.order_id.is_empty() || ack.status == "SKIPPED" {
             return;
         }
         self.inner.open_orders.write().push(TrackedOrder {
@@ -692,6 +800,111 @@ impl LiveController {
     /// Override live P&L (tests).
     pub fn set_live_pnl(&self, pnl: f64) {
         *self.inner.live_pnl.write() = pnl;
+    }
+
+    /// Snapshot of last synced venue balances for inventory skew.
+    pub fn inventory_balances(&self) -> HashMap<Exchange, VenueBalances> {
+        self.inner
+            .status
+            .read()
+            .iter()
+            .filter_map(|(ex, row)| row.balances.clone().map(|b| (*ex, b)))
+            .collect()
+    }
+
+    async fn execute_hard_leg_first(
+        &self,
+        opp: &SpreadOpportunity,
+        buy_venue: Arc<dyn ExecutionVenue>,
+        sell_venue: Arc<dyn ExecutionVenue>,
+        buy_req: OrderRequest,
+        sell_req: OrderRequest,
+        ctx: Option<&LiveExecContext>,
+    ) -> (Result<OrderAck>, Result<OrderAck>) {
+        let buy_first = harder_leg_is_buy(opp, ctx);
+        if buy_first {
+            let buy_res = place_with_timeout(buy_venue, buy_req).await;
+            let filled = buy_res.as_ref().map(|a| a.filled_qty).unwrap_or(0.0);
+            if filled <= 1e-12 {
+                return (
+                    buy_res,
+                    Ok(skipped_ack(opp.sell_exchange, opp, OrderSide::Sell)),
+                );
+            }
+            let mut hedge = sell_req;
+            hedge.qty = filled;
+            let sell_res = place_with_timeout(sell_venue, hedge).await;
+            (buy_res, sell_res)
+        } else {
+            let sell_res = place_with_timeout(sell_venue, sell_req).await;
+            let filled = sell_res.as_ref().map(|a| a.filled_qty).unwrap_or(0.0);
+            if filled <= 1e-12 {
+                return (
+                    Ok(skipped_ack(opp.buy_exchange, opp, OrderSide::Buy)),
+                    sell_res,
+                );
+            }
+            let mut hedge = buy_req;
+            hedge.qty = filled;
+            let buy_res = place_with_timeout(buy_venue, hedge).await;
+            (buy_res, sell_res)
+        }
+    }
+}
+
+fn harder_leg_is_buy(opp: &SpreadOpportunity, ctx: Option<&LiveExecContext>) -> bool {
+    let (buy_score, sell_score) = match ctx {
+        Some(ctx) => (
+            leg_hardness(
+                ctx.books
+                    .get(&(opp.buy_exchange, opp.pair))
+                    .map(|b| b.as_ref()),
+                true,
+                opp.qty,
+                ctx.latency_ms.get(&opp.buy_exchange).copied().unwrap_or(0),
+            ),
+            leg_hardness(
+                ctx.books
+                    .get(&(opp.sell_exchange, opp.pair))
+                    .map(|b| b.as_ref()),
+                false,
+                opp.qty,
+                ctx.latency_ms.get(&opp.sell_exchange).copied().unwrap_or(0),
+            ),
+        ),
+        None => (1.0, 1.0),
+    };
+    buy_score + 1e-12 >= sell_score
+}
+
+fn leg_hardness(book: Option<&OrderBook>, buy: bool, qty: f64, latency_ms: u64) -> f64 {
+    let visible = book
+        .map(|b| {
+            if buy {
+                visible_qty(&b.asks, qty)
+            } else {
+                visible_qty(&b.bids, qty)
+            }
+        })
+        .unwrap_or(qty);
+    let ratio = if qty > 0.0 {
+        (visible / qty).max(0.01)
+    } else {
+        1.0
+    };
+    (1.0 / ratio) + (latency_ms as f64 / 50.0)
+}
+
+fn skipped_ack(exchange: Exchange, opp: &SpreadOpportunity, side: OrderSide) -> OrderAck {
+    OrderAck {
+        exchange,
+        order_id: String::new(),
+        pair: opp.pair,
+        side,
+        status: "SKIPPED".into(),
+        requested_qty: opp.qty,
+        filled_qty: 0.0,
+        avg_price: 0.0,
     }
 }
 

@@ -43,7 +43,7 @@ async fn run_gmo(sink: BookSink) -> Result<()> {
     sink.set_connected(Exchange::GmoCoin, true, None);
     info!("GMO Coin websocket connected");
 
-    for pair in Pair::ALL {
+    for pair in Exchange::GmoCoin.supported_pairs() {
         let sub = json!({
             "command": "subscribe",
             "channel": "orderbooks",
@@ -104,7 +104,7 @@ fn parse_gmo_side(side: Option<&Value>) -> Vec<(f64, f64)> {
 
 async fn bootstrap_rest(sink: &BookSink) {
     let client = http_client();
-    for pair in Pair::ALL {
+    for pair in Exchange::GmoCoin.supported_pairs() {
         let url = format!("{REST_URL}?symbol={}", pair.gmo_symbol());
         match client.get(&url).send().await {
             Ok(resp) => match resp.error_for_status() {

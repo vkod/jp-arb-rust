@@ -118,7 +118,9 @@ impl PaperEngine {
         if !opp.depth_ok {
             return None;
         }
-        if opp.net_pct + 1e-12 < settings.min_net_pct() {
+        let hurdle_pct =
+            (settings.min_net_bps + opp.book_age_buffer_bps - opp.rebalance_bonus_bps) / 100.0;
+        if opp.net_pct + 1e-12 < hurdle_pct {
             return None;
         }
         let cooldown = Duration::milliseconds(settings.cooldown_ms as i64);
@@ -286,6 +288,15 @@ impl PaperEngine {
     pub fn marked_pnl_jpy(&self) -> f64 {
         self.equity_jpy() - self.start_equity_jpy
     }
+
+    /// Inventory snapshot used by the rebalance-skew calculator.
+    pub fn inventory_view(&self) -> crate::types::InventoryView {
+        crate::types::InventoryView {
+            jpy: self.jpy.clone(),
+            coins: self.coins.clone(),
+            marks: self.marks.clone(),
+        }
+    }
 }
 
 /// JST calendar date used for the daily max-loss window.
@@ -333,12 +344,17 @@ pub fn fallback_marks() -> HashMap<Pair, f64> {
         (Pair::XrpJpy, 127.0),
         (Pair::SolJpy, 9_650.0),
         (Pair::DogeJpy, 8.0),
+        (Pair::AdaJpy, 21.3),
+        (Pair::LinkJpy, 1_273.0),
+        (Pair::AvaxJpy, 977.0),
+        (Pair::LtcJpy, 6_924.0),
+        (Pair::SuiJpy, 96.7),
     ])
 }
 
 /// Collect mid prices from the live book map.
 pub fn marks_from_books(
-    books: &HashMap<(Exchange, Pair), crate::types::OrderBook>,
+    books: &HashMap<(Exchange, Pair), std::sync::Arc<crate::types::OrderBook>>,
 ) -> HashMap<Pair, f64> {
     let mut marks = fallback_marks();
     for pair in Pair::ALL {
@@ -390,6 +406,11 @@ mod tests {
             net_jpy: 175.0,
             fee_mode: FeeMode::TakerTaker,
             depth_ok: true,
+            effective_trade_size_jpy: 50_000.0,
+            dynamically_sized: false,
+            rebalance_bonus_bps: 0.0,
+            book_age_buffer_bps: 0.0,
+            effective_min_net_bps: 0.0,
         }
     }
 

@@ -65,7 +65,7 @@ async fn stream_loop(
     books: &Arc<Mutex<HashMap<Pair, OrderBookEngine>>>,
 ) -> Result<()> {
     let mut ws = ws_connect(url).await?;
-    for pair in Pair::ALL {
+    for pair in Exchange::Coincheck.supported_pairs() {
         let sub = json!({
             "type": "subscribe",
             "channel": format!("{}-orderbook", pair.snake_symbol()),
@@ -135,7 +135,7 @@ async fn handle_message(
 }
 
 async fn bootstrap_rest(sink: &BookSink, books: &Arc<Mutex<HashMap<Pair, OrderBookEngine>>>) {
-    for pair in Pair::ALL {
+    for pair in Exchange::Coincheck.supported_pairs() {
         refresh_pair(pair, sink, books).await;
     }
 }

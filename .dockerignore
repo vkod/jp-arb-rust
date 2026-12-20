@@ -1,0 +1,10 @@
+target
+**/*.sqlite
+**/*.sqlite-journal
+**/*.db
+.env
+.git
+.gitignore
+docs
+deploy
+README.md

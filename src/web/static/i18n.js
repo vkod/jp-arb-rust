@@ -81,6 +81,7 @@
       outcomeUnhedged: "UNHEDGED_LEG",
       outcomeRejected: "REJECTED",
       outcomeError: "ERROR",
+      outcomeSkipped: "SKIPPED_NO_FILL",
       liveResult: "LIVE {outcome}",
       engineHealth: "Rust Engine<br>Health",
       wsLabel: "WebSocket",
@@ -98,6 +99,14 @@
       close: "Close",
       sectionExec: "Execution",
       tradeSize: "Trade Size ¥",
+      tradeSizeHint: "M³ accepts clips down to ¥100. Live Japanese exchanges still enforce their own per-pair minimum order sizes.",
+      dynamicSizing: "Dynamic Optimal Sizing",
+      rebalanceSkew: "Rebalance Skew (bps)",
+      rebalanceSkewHint: "Relax the hurdle when a route improves inventory balance. 0 disables skew.",
+      hardLegFirst: "Hard-Leg-First Execution",
+      bookAgeBuffer: "Book-Age Buffer (bps/100ms)",
+      bookAgeBufferHint: "Adds extra hurdle as books age so stale quotes need more margin.",
+      dynClip: "dyn ¥{size}",
       minNet: "Min Net Spread bps",
       feeMode: "Fee Mode",
       bnbDiscount: "Binance BNB 25% Discount",
@@ -107,7 +116,7 @@
       unlimited: "Unlimited",
       dailyMaxLossHint: "Leave empty for unlimited. Applies to paper and live realized P&L.",
       maxTrade: "Max Trade ¥",
-      maxTradeHint: "Hard per-trade live cap. Live size is clamped to this value.",
+      maxTradeHint: "Hard per-trade live cap. Live size is clamped to this value. Clips down to ¥100 are accepted; venues still enforce pair minimums in live mode.",
       maxErrors: "Max Consecutive Errors",
       maxErrorsHint: "Live circuit breaker. Auto-disarms after this many exchange errors.",
       cooldown: "Cooldown ms",
@@ -153,7 +162,7 @@
       modeLiveLive: "LIVE ARMED · LIVE FEEDS",
       modeLiveDemo: "LIVE ARMED · DEMO FEEDS",
       errBetween: "must be between {min} and {max}",
-      errDailyLoss: "must be empty (unlimited) or a positive JPY amount",
+      errDailyLoss: "must be empty (unlimited) or between 10 and 100000000",
       vwapHint: "VWAP",
     },
     ja: {
@@ -236,6 +245,7 @@
       outcomeUnhedged: "片足約定",
       outcomeRejected: "拒否",
       outcomeError: "エラー",
+      outcomeSkipped: "未約定スキップ",
       liveResult: "本番 {outcome}",
       engineHealth: "エンジン<br>稼働状況",
       wsLabel: "WebSocket",
@@ -253,6 +263,14 @@
       close: "閉じる",
       sectionExec: "執行設定",
       tradeSize: "1回あたりの取引額 (円)",
+      tradeSizeHint: "M³ は ¥100 からのクリップに対応します。本番では各国内取引所が銘柄ごとの最低注文数量を別途適用します。",
+      dynamicSizing: "動的最適サイズ計算",
+      rebalanceSkew: "リバランス優遇幅 (bps)",
+      rebalanceSkewHint: "在庫バランスを改善する経路のハードルを緩めます。0 で無効です。",
+      hardLegFirst: "薄板先行執行 (Hard-Leg-First)",
+      bookAgeBuffer: "板遅延バッファ (bps/100ms)",
+      bookAgeBufferHint: "板が古くなるほど追加のハードルを課し、鮮度の低い気配にはより厚いマージンを要求します。",
+      dynClip: "動的 ¥{size}",
       minNet: "最低純スプレッド (bps)",
       feeMode: "手数料モード",
       bnbDiscount: "Binance BNB 25%手数料割引",
@@ -262,7 +280,7 @@
       unlimited: "無制限",
       dailyMaxLossHint: "空欄で無制限。ペーパーおよび本番の実現損益に適用されます。",
       maxTrade: "最大取引額上限 (円)",
-      maxTradeHint: "本番の1回あたり上限。本番サイズはこの値に制限されます。",
+      maxTradeHint: "本番の1回あたり上限。本番サイズはこの値に制限されます。¥100 からのクリップも受け付けますが、本番では取引所ごとの最低注文数量が適用されます。",
       maxErrors: "連続エラー停止回数",
       maxErrorsHint: "本番サーキットブレーカー。取引所エラーがこの回数連続すると自動解除します。",
       cooldown: "クールダウン (ms)",
@@ -308,7 +326,7 @@
       modeLiveLive: "本番稼働中 (LIVE)",
       modeLiveDemo: "本番稼働中 (LIVE) · デモ板",
       errBetween: "{min} 以上 {max} 以下で入力してください",
-      errDailyLoss: "空欄（無制限）または正の円金額を入力してください",
+      errDailyLoss: "空欄（無制限）または 10 以上 100000000 以下で入力してください",
       vwapHint: "出来高加重平均価格",
     },
   };
@@ -325,6 +343,7 @@
     "must be a positive integer": "正の整数を入力してください",
     "must be null or a positive number": "空欄または正の数値を入力してください",
     "must be empty (unlimited) or a positive JPY amount": "空欄（無制限）または正の円金額を入力してください",
+    "must be empty (unlimited) or between 10 and 100000000": "空欄（無制限）または 10 以上 100000000 以下で入力してください",
     "expected a JSON object": "JSONオブジェクトを送信してください",
     "live arming rejected: start the process with --live": "本番稼働を拒否しました: プロセスを --live 付きで起動してください",
     "live arming rejected: confirm token must be ARM_LIVE": "本番稼働を拒否しました: 確認文字列は ARM_LIVE である必要があります",
@@ -412,6 +431,7 @@
     if (outcome === "UNHEDGED_LEG") return t(lang, "outcomeUnhedged");
     if (outcome === "REJECTED") return t(lang, "outcomeRejected");
     if (outcome === "ERROR") return t(lang, "outcomeError");
+    if (outcome === "SKIPPED_NO_FILL") return t(lang, "outcomeSkipped");
     return outcome;
   }
 

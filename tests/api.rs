@@ -100,7 +100,12 @@ async fn health_and_state_return_json() {
 
     let i18n = app
         .clone()
-        .oneshot(Request::builder().uri("/i18n.js").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/i18n.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(i18n.status(), StatusCode::OK);
@@ -180,7 +185,7 @@ async fn settings_get_put_reset_and_validation() {
         app.clone(),
         "PUT",
         "/api/settings",
-        json!({ "trade_size_jpy": 10.0 }),
+        json!({ "trade_size_jpy": 99.0 }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -190,6 +195,16 @@ async fn settings_get_put_reset_and_validation() {
         .unwrap()
         .iter()
         .any(|e| e["field"] == "trade_size_jpy"));
+
+    let (status, yen100) = json_send(
+        app.clone(),
+        "PUT",
+        "/api/settings",
+        json!({ "trade_size_jpy": 100.0, "max_trade_jpy": 100.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(yen100["settings"]["trade_size_jpy"], 100.0);
 
     let (status, bad_loss) = json_send(
         app.clone(),

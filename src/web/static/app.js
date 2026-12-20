@@ -4,7 +4,11 @@ const EXCHANGES = [
   { id: "bitbank", name: "bitbank", short: "bitbank" },
   { id: "coincheck", name: "Coincheck", short: "Coincheck" },
 ];
-const PAIRS = ["BTC/JPY", "ETH/JPY", "SOL/JPY", "XRP/JPY", "DOGE/JPY"];
+const PAIRS = ["BTC/JPY", "ETH/JPY", "SOL/JPY", "XRP/JPY", "DOGE/JPY", "ADA/JPY", "LINK/JPY", "AVAX/JPY", "LTC/JPY", "SUI/JPY"];
+const PX_DIGITS = {
+  "XRP/JPY": 3, "DOGE/JPY": 3, "ADA/JPY": 3, "SUI/JPY": 3, "AVAX/JPY": 3,
+  "LINK/JPY": 1, "LTC/JPY": 1,
+};
 const FEE_HINT = {
   binance_japan: "taker 0.10%",
   gmo_coin: "taker 0.05%",
@@ -26,14 +30,17 @@ let dashWsState = "connecting";
 let uiLang = "en";
 
 const LIMITS = {
-  trade_size_jpy: [1000, 10000000],
+  trade_size_jpy: [100, 10000000],
   min_net_bps: [-100, 1000],
   cooldown_ms: [0, 600000],
   stale_secs: [1, 300],
   start_jpy_per_exchange: [0, 100000000],
   start_coin_jpy_per_exchange: [0, 100000000],
-  max_trade_jpy: [1000, 5000000],
+  max_trade_jpy: [100, 5000000],
   max_consecutive_errors: [1, 20],
+  rebalance_skew_bps: [0, 50],
+  book_age_buffer_bps_per_100ms: [0, 20],
+  daily_max_loss_jpy: [10, 100000000],
 };
 
 function $(id) { return document.getElementById(id); }
@@ -154,7 +161,7 @@ function fmtYenPlain(n) {
 }
 function fmtPx(n, pair) {
   if (n === null || n === undefined) return "—";
-  const digits = pair === "XRP/JPY" || pair === "DOGE/JPY" ? 3 : 0;
+  const digits = PX_DIGITS[pair] ?? 0;
   return "¥" + Number(n).toLocaleString(numLocale(), { maximumFractionDigits: digits, minimumFractionDigits: digits });
 }
 function fmtUptime(secs) {
@@ -221,11 +228,12 @@ function renderMatrix(state) {
       }
       const opp = oppFor(state, pair, buy.id, sell.id);
       if (!opp) {
-        html += `<td><div class="cell self">…</div></td>`;
+        html += `<td><div class="cell self">—</div></td>`;
         continue;
       }
       const cls = netClass(opp.net_pct);
-      html += `<td><div class="cell ${cls}"><div class="n mono">${fmtPct(opp.net_pct)}</div><div class="g mono">${t("grossShort", { pct: fmtPct(opp.gross_pct) })}</div></div></td>`;
+      const sized = opp.dynamically_sized ? `<div class="g mono">${t("dynClip", { size: Math.round(opp.effective_trade_size_jpy || opp.trade_size_jpy).toLocaleString(numLocale()) })}</div>` : "";
+      html += `<td><div class="cell ${cls}"><div class="n mono">${fmtPct(opp.net_pct)}</div><div class="g mono">${t("grossShort", { pct: fmtPct(opp.gross_pct) })}</div>${sized}</div></td>`;
     }
     html += `</tr>`;
   }
@@ -414,6 +422,10 @@ function fillSettingsForm(settings) {
   $("set-start-coin").value = settings.start_coin_jpy_per_exchange;
   $("set-max-trade").value = settings.max_trade_jpy;
   $("set-max-errors").value = settings.max_consecutive_errors;
+  $("set-dynamic-sizing").checked = settings.dynamic_sizing !== false;
+  $("set-rebalance-skew").value = settings.rebalance_skew_bps ?? 5;
+  $("set-hard-leg").checked = settings.hard_leg_first !== false;
+  $("set-book-age").value = settings.book_age_buffer_bps_per_100ms ?? 0.5;
   draftFeeMode = settings.fee_mode || "TakerTaker";
   document.querySelectorAll("#settings-fee-tabs .tab").forEach(btn => {
     btn.classList.toggle("on", btn.dataset.mode === draftFeeMode);
@@ -447,6 +459,10 @@ function readSettingsForm() {
     start_coin_jpy_per_exchange: Number($("set-start-coin").value),
     max_trade_jpy: Number($("set-max-trade").value),
     max_consecutive_errors: Number($("set-max-errors").value),
+    dynamic_sizing: $("set-dynamic-sizing").checked,
+    rebalance_skew_bps: Number($("set-rebalance-skew").value),
+    hard_leg_first: $("set-hard-leg").checked,
+    book_age_buffer_bps_per_100ms: Number($("set-book-age").value),
   };
 }
 
@@ -466,8 +482,10 @@ function validateClient(settings) {
   checkRange("start_coin_jpy_per_exchange", settings.start_coin_jpy_per_exchange, false);
   checkRange("max_trade_jpy", settings.max_trade_jpy, false);
   checkRange("max_consecutive_errors", settings.max_consecutive_errors, true);
-  if (settings.daily_max_loss_jpy !== null && (!(settings.daily_max_loss_jpy > 0) || !Number.isFinite(settings.daily_max_loss_jpy))) {
-    errors.push({ field: "daily_max_loss_jpy", message: t("errDailyLoss") });
+  checkRange("rebalance_skew_bps", settings.rebalance_skew_bps, false);
+  checkRange("book_age_buffer_bps_per_100ms", settings.book_age_buffer_bps_per_100ms, false);
+  if (settings.daily_max_loss_jpy !== null) {
+    checkRange("daily_max_loss_jpy", settings.daily_max_loss_jpy, false);
   }
   return errors;
 }

@@ -1,0 +1,36 @@
+[Unit]
+Description=M3 (Money Making Machine) Japan crypto arbitrage scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=m3
+Group=m3
+WorkingDirectory=/var/lib/m3
+EnvironmentFile=/etc/m3/.env
+ExecStart=/opt/m3/jp-arb-rust --bind 127.0.0.1 --port 8080 --db-path /var/lib/m3/jp-arb.sqlite
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/m3
+ReadOnlyPaths=/etc/m3
+
+[Install]
+WantedBy=multi-user.target

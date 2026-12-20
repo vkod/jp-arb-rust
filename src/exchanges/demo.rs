@@ -1,7 +1,7 @@
 //! Deterministic synthetic books for `--demo`.
 //!
 //! Demo mode lets the scanner, paper trader, dashboard, and tests run with
-//! **no internet and no exchange reachability**. A seeded LCG walks five
+//! **no internet and no exchange reachability**. A seeded LCG walks ten
 //! reference mids. Every few seconds one venue is cheapened on purpose so a
 //! paper fill appears in the log — otherwise a quiet demo would look broken.
 
@@ -40,6 +40,9 @@ impl DemoFeed {
             for pair in Pair::ALL {
                 let mid = demo_mid(pair, tick, &mut rng);
                 for (i, ex) in Exchange::ALL.iter().enumerate() {
+                    if !ex.supports_pair(pair) {
+                        continue;
+                    }
                     let mut venue_mid = mid * (1.0 + venue_bias(*ex, tick));
                     // Periodically open a takeable gap: GMO cheap, bitbank rich.
                     if tick % 40 < 8 && pair == Pair::EthJpy {
@@ -66,6 +69,11 @@ fn demo_mid(pair: Pair, tick: u64, rng: &mut Lcg) -> f64 {
         Pair::XrpJpy => 126.8,
         Pair::SolJpy => 9_650.0,
         Pair::DogeJpy => 8.0,
+        Pair::AdaJpy => 21.3,
+        Pair::LinkJpy => 1_273.0,
+        Pair::AvaxJpy => 977.0,
+        Pair::LtcJpy => 6_924.0,
+        Pair::SuiJpy => 96.7,
     };
     let wave = ((tick as f64) / 17.0).sin() * 0.0004;
     let noise = (rng.next_f64() - 0.5) * 0.0003;
@@ -112,6 +120,11 @@ fn tick_size(pair: Pair) -> f64 {
         Pair::XrpJpy => 0.001,
         Pair::SolJpy => 1.0,
         Pair::DogeJpy => 0.001,
+        Pair::AdaJpy => 0.001,
+        Pair::LinkJpy => 1.0,
+        Pair::AvaxJpy => 0.001,
+        Pair::LtcJpy => 0.1,
+        Pair::SuiJpy => 0.001,
     }
 }
 
@@ -126,6 +139,11 @@ fn level_qty(pair: Pair, level: usize) -> f64 {
         Pair::XrpJpy => 8_000.0,
         Pair::SolJpy => 40.0,
         Pair::DogeJpy => 80_000.0,
+        Pair::AdaJpy => 20_000.0,
+        Pair::LinkJpy => 80.0,
+        Pair::AvaxJpy => 60.0,
+        Pair::LtcJpy => 8.0,
+        Pair::SuiJpy => 800.0,
     };
     base * (1.0 + level as f64 * 0.35)
 }

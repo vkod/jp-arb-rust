@@ -35,6 +35,8 @@ pub enum MockPlaceBehavior {
     },
     /// Sleep longer than the live timeout.
     Hang,
+    /// IOC expired with a zero fill.
+    ZeroFill,
 }
 
 /// Scriptable execution venue.
@@ -127,6 +129,24 @@ impl ExecutionVenue for MockExecutionVenue {
                 Err(anyhow!("mock hang"))
             }
             MockPlaceBehavior::Fail { message } => Err(anyhow!(message)),
+            MockPlaceBehavior::ZeroFill => {
+                let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+                let ack = OrderAck {
+                    exchange: self.inner.exchange,
+                    order_id: format!("mock-{}-{id}", self.inner.exchange.short_name()),
+                    pair: req.pair,
+                    side: req.side,
+                    status: "EXPIRED".into(),
+                    requested_qty: req.qty,
+                    filled_qty: 0.0,
+                    avg_price: 0.0,
+                };
+                self.inner
+                    .orders
+                    .lock()
+                    .insert(ack.order_id.clone(), ack.clone());
+                Ok(ack)
+            }
             MockPlaceBehavior::Fill { price } => {
                 let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
                 let ack = OrderAck {
