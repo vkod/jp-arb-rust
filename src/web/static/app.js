@@ -300,6 +300,15 @@ function renderPortfolio(state) {
   }).join("");
 }
 
+function logSizeTitle(row) {
+  if (row.qty == null || !Number.isFinite(Number(row.qty))) return "";
+  const asset = String(row.pair || "").split("/")[0] || "";
+  const digits = asset === "DOGE" || asset === "XRP" ? 0 : asset === "BTC" ? 5 : 2;
+  const qty = Number(row.qty).toFixed(digits);
+  const key = row.dynamically_sized ? "sizeDynTitle" : "sizeQtyTitle";
+  return t(key, { qty, asset });
+}
+
 function renderLog(state) {
   const rows = state.log || [];
   $("log-body").innerHTML = rows.map(r => {
@@ -315,14 +324,18 @@ function renderLog(state) {
     } else if (String(r.result || "").startsWith("LIVE ")) {
       badge = r.result === "LIVE FILLED" ? "pos" : r.result === "LIVE UNHEDGED_LEG" ? "unhedged" : "skip";
     }
+    const size = r.size_jpy == null ? "—" : fmtYenPlain(r.size_jpy);
+    const title = logSizeTitle(r);
+    const titleAttr = title ? ` title="${title.replace(/"/g, "&quot;")}"` : "";
     return `<tr>
       <td class="mono">${fmtTime(r.ts)}</td>
       <td>${r.pair}</td>
       <td>${r.route}</td>
+      <td class="r mono size"${titleAttr}>${size}</td>
       <td class="r mono ${cls}">${fmtPct(r.net_pct)}</td>
       <td class="r"><span class="badge ${badge}">${label}</span></td>
     </tr>`;
-  }).join("") || `<tr><td colspan="5" style="color:#64748B">${t("waitingScan")}</td></tr>`;
+  }).join("") || `<tr><td colspan="6" style="color:#64748B">${t("waitingScan")}</td></tr>`;
 }
 
 function renderHealth(state) {

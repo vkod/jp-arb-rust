@@ -2,9 +2,11 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use chrono::Utc;
 use http_body_util::BodyExt;
 use jp_arb_rust::config::Config;
-use jp_arb_rust::engine::AppState;
+use jp_arb_rust::engine::{scan_once, AppState};
+use jp_arb_rust::types::{Exchange, OrderBook, Pair, PriceLevel};
 use jp_arb_rust::web;
 use serde_json::json;
 use tower::ServiceExt;
@@ -96,6 +98,7 @@ async fn health_and_state_return_json() {
     let html_text = String::from_utf8_lossy(&html_bytes);
     assert!(html_text.contains("Live Controls"));
     assert!(html_text.contains("Pause Paper"));
+    assert!(html_text.contains("data-i18n=\"colSize\""));
     assert!(html_text.contains("m3_ui_lang") || html_text.contains("/i18n.js"));
 
     let i18n = app
@@ -113,6 +116,70 @@ async fn health_and_state_return_json() {
     let i18n_text = String::from_utf8_lossy(&i18n_bytes);
     assert!(i18n_text.contains("ペーパーモード"));
     assert!(i18n_text.contains("片足約定"));
+    assert!(i18n_text.contains("colSize: \"Size\""));
+    assert!(i18n_text.contains("colSize: \"取引額\""));
+}
+
+fn eth_book(exchange: Exchange, bid: f64, ask: f64) -> OrderBook {
+    OrderBook {
+        exchange,
+        pair: Pair::EthJpy,
+        bids: vec![PriceLevel {
+            price: bid,
+            qty: 50.0,
+        }],
+        asks: vec![PriceLevel {
+            price: ask,
+            qty: 50.0,
+        }],
+        updated_at: Utc::now(),
+        sequence: None,
+    }
+}
+
+#[tokio::test]
+async fn state_log_includes_size_jpy_for_fills_and_opportunities() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("log-size-api.sqlite");
+    let mut config = test_config(&db);
+    // Default API fixture seeds ¥500k coin across 10 pairs, which is too thin
+    // for a ¥50k ETH clip on the sell venue.
+    config.start_coin_jpy_per_exchange = 1_000_000.0;
+    let state = AppState::new(config).unwrap();
+    state
+        .sink()
+        .publish_book(eth_book(Exchange::Coincheck, 249_900.0, 250_000.0));
+    state
+        .sink()
+        .publish_book(eth_book(Exchange::GmoCoin, 252_000.0, 252_100.0));
+    scan_once(&state).await.unwrap();
+
+    let app = web::router(state.clone());
+    let (status, dash) = json_get(app, "/api/state").await;
+    assert_eq!(status, StatusCode::OK);
+    let log = dash["log"].as_array().expect("log array");
+    assert!(!log.is_empty(), "scan should populate the opportunity log");
+
+    let fill = log
+        .iter()
+        .find(|row| row["result"] == "PAPER FILL")
+        .expect("paper fill row");
+    let fill_size = fill["size_jpy"].as_f64().expect("paper fill size_jpy");
+    let trade_buy = dash["trades"]
+        .as_array()
+        .and_then(|rows| rows.last())
+        .and_then(|row| row["buy_jpy"].as_f64())
+        .expect("paper trade buy_jpy");
+    assert!((fill_size - trade_buy).abs() < 1e-6);
+    assert!(fill["qty"].as_f64().unwrap() > 0.0);
+
+    let opportunity = log
+        .iter()
+        .find(|row| row["result"] == "WATCH" || row["result"] == "BELOW FEES")
+        .expect("opportunity log row");
+    assert!(opportunity["size_jpy"].as_f64().unwrap() > 0.0);
+    assert!(opportunity["qty"].as_f64().unwrap() > 0.0);
+    assert!(opportunity.get("dynamically_sized").is_some());
 }
 
 #[tokio::test]
