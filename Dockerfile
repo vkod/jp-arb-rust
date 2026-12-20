@@ -21,6 +21,7 @@ WORKDIR /var/lib/m3
 ENV PORT=8080
 EXPOSE 8080
 VOLUME ["/data"]
-# Bind all interfaces inside the container; publish the port only on localhost
-# or a private overlay. Never expose an unauthenticated live-trading port.
-CMD ["jp-arb-rust", "--bind", "0.0.0.0", "--port", "8080", "--db-path", "/data/jp-arb.sqlite"]
+# Bind all interfaces (dual-stack on Linux) inside the container; publish the
+# port only on localhost or a private overlay. Never expose an unauthenticated
+# live-trading port.
+CMD ["jp-arb-rust", "--bind", "::", "--port", "8080", "--db-path", "/data/jp-arb.sqlite"]
