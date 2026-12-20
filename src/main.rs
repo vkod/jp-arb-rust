@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
         trade_size_jpy = config.trade_size_jpy,
         db = %config.db_path.display(),
         cli_overrides = overrides.any(),
-        "starting jp-arb-rust (boots DISARMED / paper; live requires --live + ARM_LIVE)"
+        "starting M³ (Money Making Machine) (boots DISARMED / paper; live requires --live + ARM_LIVE)"
     );
 
     let state = AppState::from_cli(config, overrides)?;

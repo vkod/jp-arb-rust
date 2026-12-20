@@ -1,6 +1,6 @@
-# jp-arb-rust
+# M³ (Money Making Machine)
 
-Japan crypto arbitrage scanner, paper trader, and live **Command Deck** dashboard — all in one Rust binary.
+**M³ (Money Making Machine)** is a Japan crypto arbitrage scanner, paper trader, and live **Command Deck** dashboard — all in one Rust binary (`jp-arb-rust`).
 
 Phase 1 streams **public** order books from four FSA-registered Japanese exchanges, walks real depth (VWAP) for a configurable JPY clip, subtracts exact maker/taker fees (including negative maker rebates), and paper-trades any route that clears the hurdle.
 

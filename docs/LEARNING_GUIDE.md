@@ -1,6 +1,6 @@
-# Learning guide: Japan crypto arb + this Rust engine
+# Learning guide: M³ (Money Making Machine)
 
-This guide is written for a senior engineer who already ships production systems, but is new to **either** crypto market microstructure **or** Rust. The crate is the worked example: every type and task mentioned here exists under `src/`.
+This guide is written for a senior engineer who already ships production systems, but is new to **either** crypto market microstructure **or** Rust. **M³ (Money Making Machine)** is the worked example: a Japan crypto arbitrage scanner whose crate remains `jp-arb-rust`. Every type and task mentioned here exists under `src/`.
 
 ---
 
