@@ -594,6 +594,7 @@ $("settings-form").addEventListener("submit", async (ev) => {
 $("settings-form").addEventListener("input", () => { settingsDirty = true; });
 $("settings-form").addEventListener("change", () => { settingsDirty = true; });
 
+document.title = "M³ — Money Making Machine";
 renderTabs();
 connectWs();
 setInterval(pollFallback, 1500);

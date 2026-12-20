@@ -73,7 +73,7 @@ async fn index() -> Html<&'static str> {
 async fn favicon() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "image/svg+xml")],
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#6366F1"/><text x="16" y="22" text-anchor="middle" font-size="16" fill="#0B1120" font-family="sans-serif">¥</text></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0B1120"/><rect x="1.25" y="1.25" width="29.5" height="29.5" rx="6.75" fill="none" stroke="#67E8F9" stroke-width="1.5"/><text x="12" y="22.5" text-anchor="middle" font-size="15" font-weight="800" fill="#F8FAFC" font-family="Inter,system-ui,sans-serif">M</text><text x="23" y="14" text-anchor="middle" font-size="10" font-weight="800" fill="#67E8F9" font-family="Inter,system-ui,sans-serif">3</text></svg>"##,
     )
 }
 

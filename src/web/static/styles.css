@@ -7,9 +7,13 @@ body{
 }
 .mono{font-family:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
 .top{height:60px;display:flex;align-items:center;gap:18px;padding:0 22px;background:#0F172A;border-bottom:1px solid #1E293B}
-.logo{display:flex;align-items:center;gap:10px;font-weight:800;font-size:18px;letter-spacing:.2px}
-.logo .mark{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#6366F1,#22D3EE);display:grid;place-items:center;color:#0B1120;font-weight:900;font-size:15px}
-.logo small{font-weight:500;color:#94A3B8;font-size:12px;margin-left:4px}
+.logo{display:flex;align-items:center;gap:10px;min-width:0}
+.logo .mark{width:34px;height:34px;border-radius:8px;background:#0B1120;border:1.5px solid #67E8F9;display:grid;place-items:center;color:#F8FAFC;font-weight:900;font-size:15px;letter-spacing:-.4px;line-height:1;box-shadow:0 0 0 1px rgba(99,102,241,.45),inset 0 0 10px rgba(34,211,238,.14);flex:0 0 auto}
+.logo .mark sup{font-size:9px;font-weight:800;color:#67E8F9;top:-.55em}
+.logo .wordmark{display:flex;flex-direction:column;justify-content:center;line-height:1.05;min-width:0}
+.logo .brand{font-weight:800;font-size:20px;letter-spacing:.3px;color:#F8FAFC}
+.logo .brand sup{font-size:11px;font-weight:800;color:#67E8F9;top:-.5em}
+.logo small{font-weight:600;color:#A5B4FC;font-size:11px;letter-spacing:.35px;margin-top:2px}
 .pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:#0F2942;border:1px solid #22D3EE;color:#A5F3FC;font-weight:700;font-size:12px;letter-spacing:.6px}
 .pill .dot{width:8px;height:8px;border-radius:50%;background:#22D3EE;box-shadow:0 0 0 3px rgba(34,211,238,.25)}
 .pill.live{background:#7F1D1D;border-color:#F59E0B;color:#FECACA;animation:pulse-live 1.1s ease-in-out infinite}
@@ -167,6 +171,7 @@ table.mx td.rh small{display:block;color:#94A3B8;font-weight:500;font-size:10.5p
   body{height:auto;min-height:100vh}
   .kpis,.main,.bgrid{grid-template-columns:1fr}
   .logo small{display:none}
+  .logo .brand{font-size:18px}
   .top{flex-wrap:wrap;height:auto;padding:10px 16px}
   .matrix-wrap,.feed-scroll{overflow-x:auto}
   .exrow{grid-template-columns:1fr;gap:4px}
