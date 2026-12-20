@@ -19,6 +19,8 @@ let settingsOpen = false;
 let settingsDirty = false;
 let draftFeeMode = "TakerTaker";
 let toastTimer = null;
+let blotter = "paper";
+let haltDismissed = false;
 
 const LIMITS = {
   trade_size_jpy: [1000, 10000000],
@@ -27,6 +29,8 @@ const LIMITS = {
   stale_secs: [1, 300],
   start_jpy_per_exchange: [0, 100000000],
   start_coin_jpy_per_exchange: [0, 100000000],
+  max_trade_jpy: [1000, 5000000],
+  max_consecutive_errors: [1, 20],
 };
 
 function $(id) { return document.getElementById(id); }
@@ -275,6 +279,8 @@ function fillSettingsForm(settings) {
   $("set-stale").value = settings.stale_secs;
   $("set-start-jpy").value = settings.start_jpy_per_exchange;
   $("set-start-coin").value = settings.start_coin_jpy_per_exchange;
+  $("set-max-trade").value = settings.max_trade_jpy;
+  $("set-max-errors").value = settings.max_consecutive_errors;
   draftFeeMode = settings.fee_mode || "TakerTaker";
   document.querySelectorAll("#settings-fee-tabs .tab").forEach(btn => {
     btn.classList.toggle("on", btn.dataset.mode === draftFeeMode);
@@ -306,6 +312,8 @@ function readSettingsForm() {
     daily_max_loss_jpy: maxLossRaw === "" ? null : Number(maxLossRaw),
     start_jpy_per_exchange: Number($("set-start-jpy").value),
     start_coin_jpy_per_exchange: Number($("set-start-coin").value),
+    max_trade_jpy: Number($("set-max-trade").value),
+    max_consecutive_errors: Number($("set-max-errors").value),
   };
 }
 
@@ -323,6 +331,8 @@ function validateClient(settings) {
   checkRange("stale_secs", settings.stale_secs, true);
   checkRange("start_jpy_per_exchange", settings.start_jpy_per_exchange, false);
   checkRange("start_coin_jpy_per_exchange", settings.start_coin_jpy_per_exchange, false);
+  checkRange("max_trade_jpy", settings.max_trade_jpy, false);
+  checkRange("max_consecutive_errors", settings.max_consecutive_errors, true);
   if (settings.daily_max_loss_jpy !== null && (!(settings.daily_max_loss_jpy > 0) || !Number.isFinite(settings.daily_max_loss_jpy))) {
     errors.push({ field: "daily_max_loss_jpy", message: "must be empty (unlimited) or a positive JPY amount" });
   }
@@ -400,13 +410,74 @@ async function togglePause() {
   });
 }
 
+function renderVenues(state) {
+  const live = state.live || {};
+  const rows = live.venues || [];
+  $("venue-rows").innerHTML = rows.map(v => {
+    const name = exchangeName(v.exchange);
+    const cfg = v.configured ? `<span class="ok">configured</span>` : `<span class="off">no keys</span>`;
+    const bal = v.balances || {};
+    const coins = bal.coins || {};
+    const coinTxt = Object.keys(coins).slice(0, 3).map(k => `${Number(coins[k]).toFixed(4)} ${k}`).join(" · ");
+    const jpy = v.configured && bal.jpy_free != null ? fmtYenPlain(bal.jpy_free) : "—";
+    const sync = v.last_sync ? fmtTime(v.last_sync) : "never";
+    const err = v.last_error ? `<small class="neg">${v.last_error}</small>` : `<small>synced ${sync}</small>`;
+    return `<div class="vrow"><div>${name}${err}</div><div>${cfg}</div><div class="mono">${jpy} JPY<br><small>${coinTxt || "—"}</small></div><div class="mono">${sync}</div></div>`;
+  }).join("") || `<div class="vrow"><div>No venue status yet</div></div>`;
+}
+
+function renderLiveBlotter(state) {
+  const rows = (state.live && state.live.recent_orders) || [];
+  $("live-body").innerHTML = rows.map(r => {
+    const route = `${exchangeName(r.buy_exchange)} → ${exchangeName(r.sell_exchange)}`;
+    const ids = `${r.buy_order_id || "—"} / ${r.sell_order_id || "—"}`;
+    const fills = `${Number(r.buy_filled_qty || 0).toFixed(6)} @ ${fmtPx(r.buy_avg_price, r.pair)} · ${Number(r.sell_filled_qty || 0).toFixed(6)} @ ${fmtPx(r.sell_avg_price, r.pair)}`;
+    const badge = r.outcome === "FILLED" ? "pos" : r.outcome === "UNHEDGED_LEG" ? "unhedged" : "skip";
+    return `<tr>
+      <td class="mono">${fmtTime(r.ts)}</td>
+      <td>${r.pair}</td>
+      <td>${route}</td>
+      <td class="mono">${ids}</td>
+      <td class="r mono">${fills}</td>
+      <td class="r"><span class="badge ${badge}">${r.outcome}</span></td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="6" style="color:#64748B">No live executions yet.</td></tr>`;
+}
+
+function renderLiveChrome(state) {
+  const live = state.live || {};
+  const armed = !!live.live_armed;
+  const pill = $("mode-pill");
+  pill.classList.toggle("live", armed);
+  pill.classList.toggle("paper", !armed);
+  $("arm-btn").classList.toggle("hidden", armed);
+  $("disarm-btn").classList.toggle("hidden", !armed);
+  $("kill-btn").classList.toggle("hidden", !armed);
+  $("blotter-badge").textContent = armed ? "LIVE" : "PAPER";
+  $("blotter-badge").className = armed ? "badge live" : "badge paper";
+
+  const halt = live.unhedged_alert || live.live_halt_reason || live.kill_reason;
+  const banner = $("halt-banner");
+  if (halt && !haltDismissed) {
+    banner.classList.remove("hidden");
+    $("halt-title").textContent = live.unhedged_alert ? "UNHEDGED LEG" : (live.kill_reason ? "KILL SWITCH" : "LIVE HALTED");
+    $("halt-text").textContent = halt;
+  } else if (!halt) {
+    haltDismissed = false;
+    banner.classList.add("hidden");
+  }
+}
+
 function render(state) {
   lastState = state;
   renderHealth(state);
   renderPause(state);
+  renderLiveChrome(state);
   renderMatrix(state);
+  renderVenues(state);
   renderPortfolio(state);
   renderLog(state);
+  renderLiveBlotter(state);
   if (settingsOpen && !settingsDirty && state.settings) fillSettingsForm(state.settings);
 }
 
@@ -465,6 +536,55 @@ document.addEventListener("click", async (ev) => {
   if (ev.target.closest("#settings-btn")) setDrawer(true);
   if (ev.target.closest("#settings-close") || ev.target.id === "drawer-backdrop") setDrawer(false);
   if (ev.target.closest("#settings-reset")) await resetSettings();
+  const blotterBtn = ev.target.closest("#blotter-tabs .tab");
+  if (blotterBtn) {
+    blotter = blotterBtn.dataset.blotter;
+    document.querySelectorAll("#blotter-tabs .tab").forEach(btn => btn.classList.toggle("on", btn.dataset.blotter === blotter));
+    $("paper-blotter").classList.toggle("hidden", blotter !== "paper");
+    $("live-blotter").classList.toggle("hidden", blotter !== "live");
+  }
+  if (ev.target.id === "arm-btn") {
+    const live = (lastState && lastState.live) || {};
+    const settings = (lastState && lastState.settings) || {};
+    const venues = (live.venues || []).filter(v => v.configured).map(v => exchangeName(v.exchange));
+    $("arm-facts").innerHTML = [
+      `<li>Active venues: <b>${venues.join(", ") || "none"}</b></li>`,
+      `<li>trade_size_jpy: <b>¥${Math.round(settings.trade_size_jpy || lastState.trade_size_jpy || 0).toLocaleString("en-US")}</b></li>`,
+      `<li>max_trade_jpy: <b>¥${Math.round(settings.max_trade_jpy || 0).toLocaleString("en-US")}</b></li>`,
+      `<li>daily_max_loss_jpy: <b>${settings.daily_max_loss_jpy == null ? "unlimited" : "¥" + Math.round(settings.daily_max_loss_jpy).toLocaleString("en-US")}</b></li>`,
+      `<li>--live flag: <b>${live.live_flag ? "enabled" : "NOT SET — arming will be rejected"}</b></li>`,
+    ].join("");
+    $("arm-confirm").value = "";
+    $("arm-error").classList.add("hidden");
+    $("arm-modal").classList.remove("hidden");
+  }
+  if (ev.target.id === "arm-cancel") $("arm-modal").classList.add("hidden");
+  if (ev.target.id === "arm-submit") {
+    const confirm = $("arm-confirm").value.trim();
+    const res = await fetch("/api/live/arm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      $("arm-error").textContent = body.error || "arm rejected";
+      $("arm-error").classList.remove("hidden");
+    } else {
+      $("arm-modal").classList.add("hidden");
+      haltDismissed = false;
+    }
+  }
+  if (ev.target.id === "disarm-btn") await fetch("/api/live/disarm", { method: "POST" });
+  if (ev.target.id === "kill-btn") {
+    haltDismissed = false;
+    await fetch("/api/live/kill", { method: "POST" });
+  }
+  if (ev.target.id === "sync-bal-btn") await fetch("/api/live/sync-balances", { method: "POST" });
+  if (ev.target.id === "halt-dismiss") {
+    haltDismissed = true;
+    $("halt-banner").classList.add("hidden");
+  }
 });
 
 $("settings-form").addEventListener("submit", async (ev) => {

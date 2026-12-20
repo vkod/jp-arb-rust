@@ -32,6 +32,22 @@ pub const STALE_SECS_MIN: u64 = 1;
 pub const STALE_SECS_MAX: u64 = 300;
 /// Maximum starting cash or coin mark per exchange.
 pub const START_CAPITAL_MAX: f64 = 100_000_000.0;
+/// Hard floor for the live per-trade JPY cap.
+pub const MAX_TRADE_JPY_MIN: f64 = 1_000.0;
+/// Hard ceiling for the live per-trade JPY cap.
+pub const MAX_TRADE_JPY_MAX: f64 = 5_000_000.0;
+/// Lowest consecutive-error circuit-breaker threshold.
+pub const MAX_CONSECUTIVE_ERRORS_MIN: u32 = 1;
+/// Highest consecutive-error circuit-breaker threshold.
+pub const MAX_CONSECUTIVE_ERRORS_MAX: u32 = 20;
+
+fn default_max_trade_jpy() -> f64 {
+    50_000.0
+}
+
+fn default_max_consecutive_errors() -> u32 {
+    3
+}
 
 /// Live trading / risk parameters shared by the scanner, paper trader, and UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +72,12 @@ pub struct RuntimeSettings {
     pub start_jpy_per_exchange: f64,
     /// Starting coin inventory value in JPY per exchange, applied on Reset Paper.
     pub start_coin_jpy_per_exchange: f64,
+    /// Hard per-trade live notional cap.
+    #[serde(default = "default_max_trade_jpy")]
+    pub max_trade_jpy: f64,
+    /// Consecutive exchange-error circuit breaker for live execution.
+    #[serde(default = "default_max_consecutive_errors")]
+    pub max_consecutive_errors: u32,
 }
 
 impl Default for RuntimeSettings {
@@ -71,6 +93,8 @@ impl Default for RuntimeSettings {
             daily_max_loss_jpy: None,
             start_jpy_per_exchange: 500_000.0,
             start_coin_jpy_per_exchange: 500_000.0,
+            max_trade_jpy: 50_000.0,
+            max_consecutive_errors: 3,
         }
     }
 }
@@ -89,7 +113,14 @@ impl RuntimeSettings {
             daily_max_loss_jpy: None,
             start_jpy_per_exchange: config.start_jpy_per_exchange,
             start_coin_jpy_per_exchange: config.start_coin_jpy_per_exchange,
+            max_trade_jpy: 50_000.0,
+            max_consecutive_errors: 3,
         }
+    }
+
+    /// Live clip: never larger than the hard cap.
+    pub fn live_trade_size_jpy(&self) -> f64 {
+        self.trade_size_jpy.min(self.max_trade_jpy)
     }
 
     /// Minimum net spread as a percent (`min_net_bps / 100`).
@@ -180,6 +211,23 @@ impl RuntimeSettings {
                     "must be empty (unlimited) or a positive JPY amount".into(),
                 );
             }
+        }
+        check_f64(
+            &mut errors,
+            "max_trade_jpy",
+            self.max_trade_jpy,
+            MAX_TRADE_JPY_MIN,
+            MAX_TRADE_JPY_MAX,
+        );
+        if self.max_consecutive_errors < MAX_CONSECUTIVE_ERRORS_MIN
+            || self.max_consecutive_errors > MAX_CONSECUTIVE_ERRORS_MAX
+        {
+            errors.push(
+                "max_consecutive_errors",
+                format!(
+                    "must be between {MAX_CONSECUTIVE_ERRORS_MIN} and {MAX_CONSECUTIVE_ERRORS_MAX}"
+                ),
+            );
         }
         if errors.is_empty() {
             Ok(())
@@ -388,6 +436,21 @@ pub fn parse_settings_update(
             None => errors.push("start_coin_jpy_per_exchange", "must be a number".into()),
         }
     }
+    if let Some(v) = obj.get("max_trade_jpy") {
+        match as_f64(v) {
+            Some(n) => next.max_trade_jpy = n,
+            None => errors.push("max_trade_jpy", "must be a number".into()),
+        }
+    }
+    if let Some(v) = obj.get("max_consecutive_errors") {
+        match as_u64(v).and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => next.max_consecutive_errors = n,
+            None => errors.push(
+                "max_consecutive_errors",
+                "must be a positive integer".into(),
+            ),
+        }
+    }
 
     if !errors.is_empty() {
         return Err(errors);
@@ -453,6 +516,8 @@ mod tests {
         assert_eq!(d.daily_max_loss_jpy, None);
         assert_eq!(d.start_jpy_per_exchange, 500_000.0);
         assert_eq!(d.start_coin_jpy_per_exchange, 500_000.0);
+        assert_eq!(d.max_trade_jpy, 50_000.0);
+        assert_eq!(d.max_consecutive_errors, 3);
         d.validate().unwrap();
     }
 
@@ -506,6 +571,7 @@ mod tests {
             fee_mode: "TakerTaker".into(),
             stale_secs: 10,
             cooldown_ms: 2_500,
+            live: false,
         };
         let overrides = CliOverrides {
             trade_size_jpy: true,

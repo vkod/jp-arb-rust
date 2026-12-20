@@ -14,12 +14,15 @@
 
 use crate::arb::{best_opportunity, classify_net, scan_opportunities, SpreadClass};
 use crate::config::Config;
+use crate::credentials::CredentialStore;
 use crate::exchanges::binance::BinanceFeed;
 use crate::exchanges::bitbank::BitbankFeed;
 use crate::exchanges::coincheck::CoincheckFeed;
 use crate::exchanges::demo::DemoFeed;
 use crate::exchanges::gmo::GmoFeed;
 use crate::exchanges::{run_with_reconnect, BookSink, ExchangeFeed};
+use crate::execution::ExecutionVenue;
+use crate::live::{LiveController, LiveExecution};
 use crate::paper::{
     daily_max_loss_reason, fallback_marks, manual_pause_reason, marks_from_books, PaperEngine,
 };
@@ -65,6 +68,7 @@ struct AppStateInner {
     last_persist: RwLock<HashMap<String, Instant>>,
     last_snapshot: RwLock<Instant>,
     scans: AtomicU64,
+    live: LiveController,
 }
 
 impl AppState {
@@ -74,8 +78,30 @@ impl AppState {
     }
 
     /// Construct state, applying SQLite persistence and explicit CLI overrides.
+    /// Live trading always boots **DISARMED**.
     pub fn from_cli(config: Config, overrides: CliOverrides) -> Result<Self> {
         let store = Store::open(&config.db_path)?;
+        let live = LiveController::from_env(config.live, store.clone());
+        Self::from_parts(config, overrides, store, live)
+    }
+
+    /// Test constructor with injected credentials / venues. Still boots disarmed.
+    pub fn with_live(
+        config: Config,
+        credentials: CredentialStore,
+        venues: HashMap<Exchange, Arc<dyn ExecutionVenue>>,
+    ) -> Result<Self> {
+        let store = Store::open(&config.db_path)?;
+        let live = LiveController::new(config.live, credentials, venues, store.clone());
+        Self::from_parts(config, CliOverrides::default(), store, live)
+    }
+
+    fn from_parts(
+        config: Config,
+        overrides: CliOverrides,
+        store: Store,
+        live: LiveController,
+    ) -> Result<Self> {
         let persisted = store.load_runtime_settings()?;
         let persisted_settings = persisted.as_ref().and_then(|row| {
             if row.settings.validate().is_ok() {
@@ -123,6 +149,7 @@ impl AppState {
                 last_persist: RwLock::new(HashMap::new()),
                 last_snapshot: RwLock::new(Instant::now() - Duration::from_secs(60)),
                 scans: AtomicU64::new(0),
+                live,
             }),
         })
     }
@@ -205,6 +232,7 @@ impl AppState {
         }
         self.commit_settings(settings.clone(), reason)
             .map_err(|err| ApplySettingsError::Persist(err.to_string()))?;
+        self.inner.live.check_daily_loss(&settings);
         Ok(settings)
     }
 
@@ -266,6 +294,16 @@ impl AppState {
     /// SQLite handle (tests / diagnostics).
     pub fn store(&self) -> Store {
         self.inner.store.clone()
+    }
+
+    /// Live controller.
+    pub fn live(&self) -> &LiveController {
+        &self.inner.live
+    }
+
+    /// Recent live executions.
+    pub fn live_orders(&self) -> Vec<LiveExecution> {
+        self.inner.live.recent_orders()
     }
 
     /// Record that a Tokio task was spawned (health strip).
@@ -334,6 +372,7 @@ impl AppState {
             settings,
             pause_reason: self.pause_reason(),
             daily_realized_pnl_jpy,
+            live: self.inner.live.dashboard(),
         }
     }
 
@@ -343,8 +382,15 @@ impl AppState {
         let connected = feeds.iter().filter(|f| f.connected).count();
         let reconnects = feeds.iter().map(|f| f.reconnects).sum();
         let (median, p99) = latency_stats(&self.inner.scan_latencies_ms.read());
+        let live = self.inner.live.dashboard();
         EngineHealth {
-            mode: if config.demo {
+            mode: if live.live_armed {
+                if config.demo {
+                    "LIVE ARMED · DEMO FEEDS".into()
+                } else {
+                    "LIVE ARMED · LIVE FEEDS".into()
+                }
+            } else if config.demo {
                 "PAPER MODE · DEMO FEEDS".into()
             } else {
                 "PAPER MODE · LIVE FEEDS".into()
@@ -416,6 +462,21 @@ impl Engine {
         let pub_state = state.clone();
         state.note_task();
         tokio::spawn(async move { publisher_loop(pub_state).await });
+
+        if state.live().configured_count() > 0 {
+            let bal_state = state.clone();
+            state.note_task();
+            tokio::spawn(async move { balance_poll_loop(bal_state).await });
+        }
+    }
+}
+
+async fn balance_poll_loop(state: AppState) {
+    state.live().sync_balances().await;
+    let mut interval = tokio::time::interval(Duration::from_secs(12));
+    loop {
+        interval.tick().await;
+        state.live().sync_balances().await;
     }
 }
 
@@ -465,6 +526,35 @@ pub async fn scan_once(state: &AppState) -> Result<()> {
     let settings = state.settings();
     let opps = scan_opportunities(&books, &settings, now);
     *state.inner.opportunities.write() = opps.clone();
+
+    if let Some(best) = best_live_route(&opps, &settings) {
+        match state.live().try_execute(&best, &settings).await {
+            Ok(Some(exec)) => {
+                info!(
+                    pair = %exec.pair,
+                    outcome = exec.outcome.as_str(),
+                    "live execution"
+                );
+                push_log(
+                    state,
+                    LogEntry {
+                        ts: exec.ts,
+                        pair: exec.pair.as_str().into(),
+                        route: format!(
+                            "{} → {}",
+                            exec.buy_exchange.short_name(),
+                            exec.sell_exchange.short_name()
+                        ),
+                        net_pct: best.net_pct,
+                        result: format!("LIVE {}", exec.outcome.as_str()),
+                        pnl_jpy: Some(exec.realized_pnl_jpy),
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(err) => warn!(error = %err, "live execution failed"),
+        }
+    }
 
     // Paper-trade the best executable route that clears the hurdle.
     if let Some(best) = best_opportunity(&opps) {
@@ -575,6 +665,20 @@ pub enum ApplySettingsError {
     Invalid(SettingsErrors),
     /// SQLite persist failed.
     Persist(String),
+}
+
+fn best_live_route(
+    opps: &[SpreadOpportunity],
+    settings: &RuntimeSettings,
+) -> Option<SpreadOpportunity> {
+    opps.iter()
+        .filter(|o| o.depth_ok && o.net_pct + 1e-12 >= settings.min_net_pct())
+        .max_by(|a, b| {
+            a.net_pct
+                .partial_cmp(&b.net_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned()
 }
 
 fn maybe_log_opportunity(state: &AppState, opp: &SpreadOpportunity) {
@@ -722,6 +826,7 @@ mod tests {
             fee_mode: "TakerTaker".into(),
             stale_secs: 10,
             cooldown_ms: 2_500,
+            live: false,
         }
     }
 

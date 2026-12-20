@@ -23,16 +23,19 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    jp_arb_rust::credentials::load_dotenv();
+
     let matches = Config::command().get_matches();
     let config = Config::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let overrides = CliOverrides::from_matches(&matches);
     info!(
         port = config.port,
         demo = config.demo,
+        live_flag = config.live,
         trade_size_jpy = config.trade_size_jpy,
         db = %config.db_path.display(),
         cli_overrides = overrides.any(),
-        "starting jp-arb-rust Phase 1 (paper only)"
+        "starting jp-arb-rust (boots DISARMED / paper; live requires --live + ARM_LIVE)"
     );
 
     let state = AppState::from_cli(config, overrides)?;

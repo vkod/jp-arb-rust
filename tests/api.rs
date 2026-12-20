@@ -23,6 +23,7 @@ fn test_config(db: &std::path::Path) -> Config {
         fee_mode: "TakerTaker".into(),
         stale_secs: 10,
         cooldown_ms: 2_500,
+        live: false,
     }
 }
 

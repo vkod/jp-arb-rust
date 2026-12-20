@@ -531,6 +531,8 @@ pub struct DashboardState {
     pub pause_reason: Option<String>,
     /// Today's realized paper P&L in JPY (JST calendar day).
     pub daily_realized_pnl_jpy: f64,
+    /// Live-trading status, venue balances, and recent live orders.
+    pub live: crate::live::LiveDashboard,
 }
 
 /// Top-of-book quote tagged with its pair.

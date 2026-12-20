@@ -6,6 +6,7 @@
 //! (`--db-path`); treat it as research history, not as a source of truth for
 //! live trading — Phase 1 never talks to a private exchange API.
 
+use crate::live::LiveExecution;
 use crate::settings::{PersistedRuntime, RuntimeSettings};
 use crate::types::{FeeMode, PaperTrade, SpreadOpportunity};
 use anyhow::{Context, Result};
@@ -78,9 +79,29 @@ impl Store {
                 settings_json TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS live_executions (
+                id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                pair TEXT NOT NULL,
+                buy_exchange TEXT NOT NULL,
+                sell_exchange TEXT NOT NULL,
+                requested_qty REAL NOT NULL,
+                buy_order_id TEXT,
+                sell_order_id TEXT,
+                buy_status TEXT NOT NULL,
+                sell_status TEXT NOT NULL,
+                buy_filled_qty REAL NOT NULL,
+                sell_filled_qty REAL NOT NULL,
+                buy_avg_price REAL NOT NULL,
+                sell_avg_price REAL NOT NULL,
+                realized_pnl_jpy REAL NOT NULL,
+                outcome TEXT NOT NULL,
+                error_detail TEXT
+            );
             CREATE INDEX IF NOT EXISTS idx_opp_ts ON opportunities(ts);
             CREATE INDEX IF NOT EXISTS idx_trade_ts ON paper_trades(ts);
             CREATE INDEX IF NOT EXISTS idx_snap_ts ON spread_snapshots(ts);
+            CREATE INDEX IF NOT EXISTS idx_live_ts ON live_executions(ts);
             ",
         )?;
         Ok(Self {
@@ -296,6 +317,84 @@ impl Store {
         Ok(())
     }
 
+    /// Persist one live round-trip attempt. Never stores API keys.
+    pub fn insert_live_execution(&self, row: &LiveExecution) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO live_executions (
+                id, ts, pair, buy_exchange, sell_exchange, requested_qty,
+                buy_order_id, sell_order_id, buy_status, sell_status,
+                buy_filled_qty, sell_filled_qty, buy_avg_price, sell_avg_price,
+                realized_pnl_jpy, outcome, error_detail
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                row.id,
+                row.ts.to_rfc3339(),
+                row.pair.as_str(),
+                row.buy_exchange.display_name(),
+                row.sell_exchange.display_name(),
+                row.requested_qty,
+                row.buy_order_id,
+                row.sell_order_id,
+                row.buy_status,
+                row.sell_status,
+                row.buy_filled_qty,
+                row.sell_filled_qty,
+                row.buy_avg_price,
+                row.sell_avg_price,
+                row.realized_pnl_jpy,
+                row.outcome.as_str(),
+                row.error_detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load recent live executions (newest first).
+    pub fn recent_live_executions(&self, limit: usize) -> Result<Vec<LiveExecution>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, pair, buy_exchange, sell_exchange, requested_qty,
+                    buy_order_id, sell_order_id, buy_status, sell_status,
+                    buy_filled_qty, sell_filled_qty, buy_avg_price, sell_avg_price,
+                    realized_pnl_jpy, outcome, error_detail
+             FROM live_executions ORDER BY ts DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(LiveExecution {
+                id: row.get(0)?,
+                ts: parse_ts(&row.get::<_, String>(1)?),
+                pair: crate::types::Pair::parse_label(&row.get::<_, String>(2)?)
+                    .unwrap_or(crate::types::Pair::BtcJpy),
+                buy_exchange: row
+                    .get::<_, String>(3)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::BinanceJapan),
+                sell_exchange: row
+                    .get::<_, String>(4)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::GmoCoin),
+                requested_qty: row.get(5)?,
+                buy_order_id: row.get(6)?,
+                sell_order_id: row.get(7)?,
+                buy_status: row.get(8)?,
+                sell_status: row.get(9)?,
+                buy_filled_qty: row.get(10)?,
+                sell_filled_qty: row.get(11)?,
+                buy_avg_price: row.get(12)?,
+                sell_avg_price: row.get(13)?,
+                realized_pnl_jpy: row.get(14)?,
+                outcome: crate::live::LiveOutcome::parse(&row.get::<_, String>(15)?),
+                error_detail: row.get(16)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// `updated_at_ms` of the persisted settings row, if any (tests).
     pub fn runtime_settings_updated_at_ms(&self) -> Result<Option<i64>> {
         let conn = self.conn.lock();
@@ -396,6 +495,8 @@ mod tests {
             daily_max_loss_jpy: Some(12_000.0),
             start_jpy_per_exchange: 250_000.0,
             start_coin_jpy_per_exchange: 300_000.0,
+            max_trade_jpy: 40_000.0,
+            max_consecutive_errors: 4,
         };
         {
             let store = Store::open(&path).unwrap();

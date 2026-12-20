@@ -6,6 +6,7 @@
 //! REST endpoints exist for curl, tests, and clients that cannot hold a socket.
 
 use crate::engine::{AppState, ApplySettingsError};
+use crate::live::ArmBody;
 use crate::settings::{parse_settings_update, RuntimeSettings, SettingsErrors};
 use crate::types::FeeMode;
 use axum::body::Bytes;
@@ -45,6 +46,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/settings/reset", post(api_settings_reset))
         .route("/api/paper/pause", post(api_paper_pause))
+        .route("/api/live/arm", post(api_live_arm))
+        .route("/api/live/disarm", post(api_live_disarm))
+        .route("/api/live/kill", post(api_live_kill))
+        .route("/api/live/orders", get(api_live_orders))
+        .route("/api/live/sync-balances", post(api_live_sync_balances))
         .route("/ws", get(ws_upgrade))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -250,6 +256,42 @@ fn settings_payload(state: &AppState) -> Value {
 
 fn settings_error_response(errors: SettingsErrors) -> Response {
     (StatusCode::BAD_REQUEST, Json(errors)).into_response()
+}
+
+async fn api_live_arm(State(state): State<AppState>, Json(body): Json<ArmBody>) -> Response {
+    match state.live().arm(&body.confirm) {
+        Ok(()) => {
+            state.publish_now().await;
+            Json(state.live().dashboard()).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_live_disarm(State(state): State<AppState>) -> impl IntoResponse {
+    state.live().disarm("manual disarm");
+    state.publish_now().await;
+    Json(state.live().dashboard())
+}
+
+async fn api_live_kill(State(state): State<AppState>) -> impl IntoResponse {
+    let _ = state.live().kill("kill switch").await;
+    state.publish_now().await;
+    Json(state.live().dashboard())
+}
+
+async fn api_live_orders(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.live_orders())
+}
+
+async fn api_live_sync_balances(State(state): State<AppState>) -> impl IntoResponse {
+    state.live().sync_balances().await;
+    state.publish_now().await;
+    Json(state.live().dashboard())
 }
 
 async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
