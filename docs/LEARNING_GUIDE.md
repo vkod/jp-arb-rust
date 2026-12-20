@@ -215,7 +215,7 @@ The same database also stores a single `runtime_settings` row: JSON for the live
 const INDEX_HTML: &str = include_str!("static/index.html");
 ```
 
-Axum serves `/`, `/styles.css`, `/app.js`, REST, and `/ws`. The browser paints from WebSocket frames; `/api/state` is the same JSON for curl and tests.
+Axum serves `/`, `/styles.css`, `/i18n.js`, `/app.js`, REST, and `/ws`. The browser paints from WebSocket frames; `/api/state` is the same JSON for curl and tests. UI language is chosen in the browser (`ja` when the first preferred language is Japanese) and does not change API field names.
 
 Bind address defaults to `0.0.0.0` so the dashboard is reachable in containers; the port defaults to 8080.
 

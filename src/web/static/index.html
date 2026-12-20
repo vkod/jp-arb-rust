@@ -4,31 +4,55 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>M³ — Money Making Machine</title>
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(location.search);
+        var q = (params.get("lang") || "").toLowerCase();
+        var stored = null;
+        try { stored = localStorage.getItem("m3_ui_lang"); } catch (e) {}
+        var lang;
+        if (q === "ja" || q.indexOf("ja-") === 0) lang = "ja";
+        else if (q === "en" || q.indexOf("en-") === 0) lang = "en";
+        else if (stored === "ja" || stored === "en") lang = stored;
+        else {
+          var firstLang = (Array.isArray(navigator.languages) && navigator.languages.length > 0 ? navigator.languages[0] : navigator.language || "en").toLowerCase();
+          lang = (firstLang === "ja" || firstLang.indexOf("ja-") === 0) ? "ja" : "en";
+        }
+        document.documentElement.lang = lang;
+        document.documentElement.setAttribute("data-ui-lang", lang);
+      } catch (e) {}
+    })();
+  </script>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230B1120'/%3E%3Crect x='1.25' y='1.25' width='29.5' height='29.5' rx='6.75' fill='none' stroke='%2367E8F9' stroke-width='1.5'/%3E%3Ctext x='12' y='22.5' text-anchor='middle' font-size='15' font-weight='800' fill='%23F8FAFC' font-family='Inter,system-ui,sans-serif'%3EM%3C/text%3E%3Ctext x='23' y='14' text-anchor='middle' font-size='10' font-weight='800' fill='%2367E8F9' font-family='Inter,system-ui,sans-serif'%3E3%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <header class="top">
-    <div class="logo" aria-label="M³ — Money Making Machine">
+    <div class="logo" aria-label="M³ — Money Making Machine" data-i18n-aria="brandAria">
       <div class="mark" aria-hidden="true">M<sup>3</sup></div>
       <div class="wordmark">
         <span class="brand">M<sup>3</sup></span>
-        <small>Money Making Machine</small>
+        <small data-i18n="brandSub">Money Making Machine</small>
       </div>
     </div>
     <div class="pill paper" id="mode-pill"><span class="dot"></span><span id="mode-label">PAPER MODE · LIVE FEEDS</span></div>
     <div class="live-actions">
-      <button class="btn arm" id="arm-btn" type="button">Arm Live</button>
-      <button class="btn disarm hidden" id="disarm-btn" type="button">Disarm</button>
-      <button class="btn kill hidden" id="kill-btn" type="button">KILL SWITCH</button>
+      <button class="btn arm" id="arm-btn" type="button" data-i18n="armLive">Arm Live</button>
+      <button class="btn disarm hidden" id="disarm-btn" type="button" data-i18n="disarm">Disarm</button>
+      <button class="btn kill hidden" id="kill-btn" type="button" data-i18n="killSwitch">KILL SWITCH</button>
     </div>
     <div class="spacer"></div>
+    <div class="lang-toggle" id="lang-toggle" role="group" aria-label="Language" data-i18n-aria="langGroup">
+      <button type="button" class="lang-btn" data-lang="en">EN</button>
+      <button type="button" class="lang-btn" data-lang="ja">日本語</button>
+    </div>
     <button class="kill" id="pause-btn" type="button">Pause Paper</button>
     <button class="btn settings-btn" id="settings-btn" type="button">
-      Settings
+      <span data-i18n="settings">Settings</span>
       <span class="pause-badge hidden" id="pause-badge">PAUSED</span>
     </button>
-    <div class="clock">Snapshot <b id="clock">—</b> · uptime <b id="uptime">00:00:00</b></div>
+    <div class="clock"><span data-i18n="snapshot">Snapshot</span> <b id="clock">—</b> · <span data-i18n="uptime">uptime</span> <b id="uptime">00:00:00</b></div>
   </header>
 
   <div class="pause-banner hidden" id="pause-banner">
@@ -39,43 +63,43 @@
   <div class="alert-banner hidden" id="halt-banner">
     <b id="halt-title">LIVE HALTED</b>
     <span id="halt-text"></span>
-    <button class="btn" id="halt-dismiss" type="button">Dismiss</button>
+    <button class="btn" id="halt-dismiss" type="button" data-i18n="dismiss">Dismiss</button>
   </div>
 
   <section class="kpis">
     <div class="kpi amber">
-      <div class="lbl">Best Net Spread Now</div>
+      <div class="lbl" data-i18n="kpiBest">Best Net Spread Now</div>
       <div class="val mono" id="kpi-best">—</div>
       <div class="sub" id="kpi-best-sub">waiting for books…</div>
     </div>
     <div class="kpi emerald">
-      <div class="lbl">Paper P&amp;L Today</div>
+      <div class="lbl" data-i18n="kpiPnl">Paper P&amp;L Today</div>
       <div class="val mono" id="kpi-pnl">—</div>
       <div class="sub" id="kpi-pnl-sub">simulated fills</div>
     </div>
     <div class="kpi indigo">
-      <div class="lbl">Active Feeds</div>
+      <div class="lbl" data-i18n="kpiFeeds">Active Feeds</div>
       <div class="val mono" id="kpi-feeds">0 / 4</div>
       <div class="sub">Binance Japan · GMO Coin · bitbank · Coincheck</div>
     </div>
     <div class="kpi cyan">
-      <div class="lbl">Engine Latency</div>
+      <div class="lbl" data-i18n="kpiLatency">Engine Latency</div>
       <div class="val mono" id="kpi-lat">—</div>
-      <div class="sub" id="kpi-lat-sub">median feed → decision</div>
+      <div class="sub" id="kpi-lat-sub" data-i18n="latencyHint">median feed → decision</div>
     </div>
   </section>
 
   <section class="main">
     <div class="panel bar-indigo">
       <div class="ph">
-        <h2>Live Cross-Exchange Spread Matrix</h2>
+        <h2 data-i18n="matrixTitle">Live Cross-Exchange Spread Matrix</h2>
         <span class="tag" id="matrix-tag">net of fees · row = buy, column = sell · VWAP depth</span>
         <div class="right tabs" id="pair-tabs"></div>
       </div>
       <div class="legend">
-        <span><i style="background:#10B981"></i>Profitable (net &gt; 0)</span>
-        <span><i style="background:#F59E0B"></i>Near hurdle (net −0.05% to 0)</span>
-        <span><i style="background:#E11D48"></i>Below fees</span>
+        <span><i style="background:#10B981"></i><span data-i18n="legendProfit">Profitable (net &gt; 0)</span></span>
+        <span><i style="background:#F59E0B"></i><span data-i18n="legendNear">Near hurdle (net −0.05% to 0)</span></span>
+        <span><i style="background:#E11D48"></i><span data-i18n="legendBelow">Below fees</span></span>
       </div>
       <div class="matrix-wrap">
         <table class="mx" id="matrix"></table>
@@ -89,10 +113,10 @@
     <div class="right-col">
       <div class="panel bar-slate" id="venue-panel">
         <div class="ph">
-          <h2>Live Venue Status &amp; Balances</h2>
-          <span class="tag">env keys only · secrets never leave the process</span>
+          <h2 data-i18n="venueTitle">Live Venue Status &amp; Balances</h2>
+          <span class="tag" data-i18n="venueTag">env keys only · secrets never leave the process</span>
           <div class="right">
-            <button class="btn" id="sync-bal-btn" type="button">Sync balances</button>
+            <button class="btn" id="sync-bal-btn" type="button" data-i18n="syncBalances">Sync balances</button>
           </div>
         </div>
         <div class="venues" id="venue-rows"></div>
@@ -100,38 +124,38 @@
 
       <div class="panel bar-slate">
         <div class="ph">
-          <h2>Paper-Trading Portfolio</h2>
-          <span class="tag">simulated balances · pre-funded on each exchange</span>
+          <h2 data-i18n="portfolioTitle">Paper-Trading Portfolio</h2>
+          <span class="tag" data-i18n="portfolioTag">simulated balances · pre-funded on each exchange</span>
           <div class="right">
-            <button class="btn" id="reset-btn" type="button">Reset paper</button>
+            <button class="btn" id="reset-btn" type="button" data-i18n="resetPaper">Reset paper</button>
           </div>
         </div>
         <div class="bal">
           <div class="total">
             <span class="v mono" id="eq-total">—</span>
             <span class="d mono" id="eq-delta">—</span>
-            <span class="eq-label">Total equity</span>
+            <span class="eq-label" data-i18n="totalEquity">Total equity</span>
           </div>
           <div id="portfolio-rows"></div>
           <div class="keys">
             <span><i style="background:#6366F1"></i>JPY</span>
             <span><i style="background:#F59E0B"></i>BTC</span>
-            <span><i style="background:#22D3EE"></i>ETH / alts</span>
+            <span><i style="background:#22D3EE"></i><span data-i18n="alts">ETH / alts</span></span>
           </div>
         </div>
       </div>
 
       <div class="panel feed bar-slate">
         <div class="ph">
-          <h2>Simulated Trades &amp; Opportunity Log</h2>
+          <h2 data-i18n="logTitle">Simulated Trades &amp; Opportunity Log</h2>
           <div class="right">
             <div class="tabs" id="blotter-tabs">
-              <button class="tab on" data-blotter="paper" type="button">Paper / Log</button>
-              <button class="tab" data-blotter="live" type="button">Live Orders</button>
+              <button class="tab on" data-blotter="paper" type="button" data-i18n="blotterPaper">Paper / Log</button>
+              <button class="tab" data-blotter="live" type="button" data-i18n="blotterLive">Live Orders</button>
             </div>
             <div class="tabs" id="fee-tabs">
-              <button class="tab on" data-mode="TakerTaker" type="button">Taker-Taker</button>
-              <button class="tab" data-mode="MakerTaker" type="button">Maker-Taker</button>
+              <button class="tab on" data-mode="TakerTaker" type="button" data-i18n="feeTaker" title="Taker-Taker（成行×成行）">Taker-Taker</button>
+              <button class="tab" data-mode="MakerTaker" type="button" data-i18n="feeMaker" title="Maker-Taker（指値×成行）">Maker-Taker</button>
             </div>
             <span class="badge paper" id="blotter-badge">PAPER</span>
           </div>
@@ -139,7 +163,13 @@
         <div class="feed-scroll" id="paper-blotter">
           <table>
             <thead>
-              <tr><th>Time</th><th>Pair</th><th>Route</th><th class="r">Net</th><th class="r">Result</th></tr>
+              <tr>
+                <th data-i18n="colTime">Time</th>
+                <th data-i18n="colPair">Pair</th>
+                <th data-i18n="colRoute">Route</th>
+                <th class="r" data-i18n="colNet">Net</th>
+                <th class="r" data-i18n="colResult">Result</th>
+              </tr>
             </thead>
             <tbody id="log-body"></tbody>
           </table>
@@ -147,7 +177,14 @@
         <div class="feed-scroll hidden" id="live-blotter">
           <table>
             <thead>
-              <tr><th>Time</th><th>Pair</th><th>Route</th><th>Buy / Sell IDs</th><th class="r">Fills</th><th class="r">Outcome</th></tr>
+              <tr>
+                <th data-i18n="colTime">Time</th>
+                <th data-i18n="colPair">Pair</th>
+                <th data-i18n="colRoute">Route</th>
+                <th data-i18n="colIds">Buy / Sell IDs</th>
+                <th class="r" data-i18n="colFills">Fills</th>
+                <th class="r" data-i18n="colOutcome">Outcome</th>
+              </tr>
             </thead>
             <tbody id="live-body"></tbody>
           </table>
@@ -157,16 +194,16 @@
   </section>
 
   <footer class="bottom">
-    <div class="title">Rust Engine<br>Health</div>
+    <div class="title" data-i18n-html="engineHealth">Rust Engine<br>Health</div>
     <div id="feed-pills" class="feed-pills"></div>
     <div class="sep"></div>
-    <div class="stat">WebSocket <b id="ws-stat">0/4 connected</b></div>
-    <div class="stat">Ticks <b class="mono" id="tick-stat">0/s</b></div>
+    <div class="stat"><span data-i18n="wsLabel">WebSocket</span> <b id="ws-stat">0/4 connected</b></div>
+    <div class="stat"><span data-i18n="ticksLabel">Ticks</span> <b class="mono" id="tick-stat">0/s</b></div>
     <div class="sep"></div>
-    <div class="stat">Tokio tasks <b class="mono" id="task-stat">0</b></div>
-    <div class="stat">Workers <b class="mono" id="worker-stat">0</b></div>
-    <div class="stat">Reconnects <b class="mono" id="reconn-stat">0</b></div>
-    <div class="stat">Mem <b class="mono" id="mem-stat">0 MB</b></div>
+    <div class="stat"><span data-i18n="tokioTasks">Tokio tasks</span> <b class="mono" id="task-stat">0</b></div>
+    <div class="stat"><span data-i18n="workers">Workers</span> <b class="mono" id="worker-stat">0</b></div>
+    <div class="stat"><span data-i18n="reconnects">Reconnects</span> <b class="mono" id="reconn-stat">0</b></div>
+    <div class="stat"><span data-i18n="mem">Mem</span> <b class="mono" id="mem-stat">0 MB</b></div>
     <div class="spacer"></div>
     <div class="stat" id="dash-ws">dashboard ws: connecting</div>
   </footer>
@@ -175,84 +212,84 @@
   <aside class="drawer" id="settings-drawer" aria-hidden="true">
     <div class="drawer-head">
       <div>
-        <h2>Live Controls</h2>
-        <p>Changes apply immediately and persist in SQLite across restarts.</p>
+        <h2 data-i18n="liveControls">Live Controls</h2>
+        <p data-i18n="liveControlsHint">Changes apply immediately and persist in SQLite across restarts.</p>
       </div>
-      <button class="btn" id="settings-close" type="button">Close</button>
+      <button class="btn" id="settings-close" type="button" data-i18n="close">Close</button>
     </div>
     <form id="settings-form" novalidate>
       <section class="ctrl exec">
-        <h3>Execution</h3>
-        <label>Trade Size ¥
+        <h3 data-i18n="sectionExec">Execution</h3>
+        <label><span data-i18n="tradeSize">Trade Size ¥</span>
           <input id="set-trade-size" name="trade_size_jpy" type="number" min="1000" max="10000000" step="1000">
           <small class="err" data-err="trade_size_jpy"></small>
         </label>
-        <label>Min Net Spread bps
+        <label><span data-i18n="minNet">Min Net Spread bps</span>
           <input id="set-min-net" name="min_net_bps" type="number" min="-100" max="1000" step="0.1">
           <small class="err" data-err="min_net_bps"></small>
         </label>
         <div class="field">
-          <span>Fee Mode</span>
+          <span data-i18n="feeMode">Fee Mode</span>
           <div class="tabs" id="settings-fee-tabs">
-            <button class="tab on" data-mode="TakerTaker" type="button">Taker-Taker</button>
-            <button class="tab" data-mode="MakerTaker" type="button">Maker-Taker</button>
+            <button class="tab on" data-mode="TakerTaker" type="button" data-i18n="feeTaker">Taker-Taker</button>
+            <button class="tab" data-mode="MakerTaker" type="button" data-i18n="feeMaker">Maker-Taker</button>
           </div>
           <small class="err" data-err="fee_mode"></small>
         </div>
         <label class="check">
           <input id="set-bnb" name="binance_bnb_discount" type="checkbox">
-          Binance BNB 25% Discount
+          <span data-i18n="bnbDiscount">Binance BNB 25% Discount</span>
         </label>
       </section>
 
       <section class="ctrl safety">
-        <h3>Timing &amp; Safety</h3>
+        <h3 data-i18n="sectionSafety">Timing &amp; Safety</h3>
         <div class="field">
-          <span>Paper Trading</span>
+          <span data-i18n="paperTrading">Paper Trading</span>
           <button class="kill compact" id="drawer-pause-btn" type="button">Pause Paper</button>
           <small class="hint" id="drawer-pause-reason"></small>
         </div>
-        <label>Daily Max Loss Cap ¥
-          <input id="set-max-loss" name="daily_max_loss_jpy" type="number" min="1" step="100" placeholder="Unlimited">
-          <small class="hint">Leave empty for unlimited. Applies to paper and live realized P&amp;L.</small>
+        <label><span data-i18n="dailyMaxLoss">Daily Max Loss Cap ¥</span>
+          <input id="set-max-loss" name="daily_max_loss_jpy" type="number" min="1" step="100" placeholder="Unlimited" data-i18n-placeholder="unlimited">
+          <small class="hint" data-i18n="dailyMaxLossHint">Leave empty for unlimited. Applies to paper and live realized P&amp;L.</small>
           <small class="err" data-err="daily_max_loss_jpy"></small>
         </label>
-        <label>Max Trade ¥
+        <label><span data-i18n="maxTrade">Max Trade ¥</span>
           <input id="set-max-trade" name="max_trade_jpy" type="number" min="1000" max="5000000" step="1000">
-          <small class="hint">Hard per-trade live cap. Live size is clamped to this value.</small>
+          <small class="hint" data-i18n="maxTradeHint">Hard per-trade live cap. Live size is clamped to this value.</small>
           <small class="err" data-err="max_trade_jpy"></small>
         </label>
-        <label>Max Consecutive Errors
+        <label><span data-i18n="maxErrors">Max Consecutive Errors</span>
           <input id="set-max-errors" name="max_consecutive_errors" type="number" min="1" max="20" step="1">
-          <small class="hint">Live circuit breaker. Auto-disarms after this many exchange errors.</small>
+          <small class="hint" data-i18n="maxErrorsHint">Live circuit breaker. Auto-disarms after this many exchange errors.</small>
           <small class="err" data-err="max_consecutive_errors"></small>
         </label>
-        <label>Cooldown ms
+        <label><span data-i18n="cooldown">Cooldown ms</span>
           <input id="set-cooldown" name="cooldown_ms" type="number" min="0" max="600000" step="50">
           <small class="err" data-err="cooldown_ms"></small>
         </label>
-        <label>Stale Book Timeout sec
+        <label><span data-i18n="staleTimeout">Stale Book Timeout sec</span>
           <input id="set-stale" name="stale_secs" type="number" min="1" max="300" step="1">
           <small class="err" data-err="stale_secs"></small>
         </label>
       </section>
 
       <section class="ctrl capital">
-        <h3>Paper Capital</h3>
-        <label>Starting JPY / Exchange
+        <h3 data-i18n="sectionCapital">Paper Capital</h3>
+        <label><span data-i18n="startJpy">Starting JPY / Exchange</span>
           <input id="set-start-jpy" name="start_jpy_per_exchange" type="number" min="0" max="100000000" step="1000">
           <small class="err" data-err="start_jpy_per_exchange"></small>
         </label>
-        <label>Starting Coin Value / Exchange
+        <label><span data-i18n="startCoin">Starting Coin Value / Exchange</span>
           <input id="set-start-coin" name="start_coin_jpy_per_exchange" type="number" min="0" max="100000000" step="1000">
           <small class="err" data-err="start_coin_jpy_per_exchange"></small>
         </label>
-        <p class="note">These starting balances apply the next time you click <b>Reset paper</b>.</p>
+        <p class="note" data-i18n-html="capitalNote">These starting balances apply the next time you click <b>Reset paper</b>.</p>
       </section>
 
       <div class="drawer-actions">
-        <button class="btn primary" id="settings-save" type="submit">Apply &amp; Save</button>
-        <button class="btn" id="settings-reset" type="button">Reset to Defaults</button>
+        <button class="btn primary" id="settings-save" type="submit" data-i18n="applySave">Apply &amp; Save</button>
+        <button class="btn" id="settings-reset" type="button" data-i18n="resetDefaults">Reset to Defaults</button>
       </div>
       <div class="form-status" id="settings-status"></div>
     </form>
@@ -262,19 +299,20 @@
 
   <div class="modal hidden" id="arm-modal">
     <div class="modal-card">
-      <h2>Arm live trading</h2>
-      <p class="warn-copy">This sends <b>real orders</b> with real funds. The process is currently disarmed. Confirm the limits below, then type <code>ARM_LIVE</code>.</p>
+      <h2 data-i18n="armTitle">Arm live trading</h2>
+      <p class="warn-copy" data-i18n-html="armWarn">This sends <b>real orders</b> with real funds. The process is currently disarmed. Confirm the limits below, then type <code>ARM_LIVE</code>.</p>
       <ul class="arm-facts" id="arm-facts"></ul>
-      <label>Type ARM_LIVE to confirm
+      <label><span data-i18n="armTypeConfirm">Type ARM_LIVE to confirm</span>
         <input id="arm-confirm" type="text" autocomplete="off" spellcheck="false">
       </label>
       <div class="modal-actions">
-        <button class="btn" id="arm-cancel" type="button">Cancel</button>
-        <button class="btn arm" id="arm-submit" type="button">Confirm arm</button>
+        <button class="btn" id="arm-cancel" type="button" data-i18n="cancel">Cancel</button>
+        <button class="btn arm" id="arm-submit" type="button" data-i18n="confirmArm">Confirm arm</button>
       </div>
       <p class="err hidden" id="arm-error"></p>
     </div>
   </div>
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -23,6 +23,7 @@ use tracing::{info, warn};
 
 const INDEX_HTML: &str = include_str!("static/index.html");
 const STYLES_CSS: &str = include_str!("static/styles.css");
+const I18N_JS: &str = include_str!("static/i18n.js");
 const APP_JS: &str = include_str!("static/app.js");
 
 /// Build the application router.
@@ -31,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/favicon.ico", get(favicon))
         .route("/styles.css", get(styles))
+        .route("/i18n.js", get(i18n_script))
         .route("/app.js", get(script))
         .route("/api/state", get(api_state))
         .route("/api/opportunities", get(api_opportunities))
@@ -81,6 +83,16 @@ async fn styles() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         STYLES_CSS,
+    )
+}
+
+async fn i18n_script() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        I18N_JS,
     )
 }
 
