@@ -41,10 +41,16 @@ Requires **Rust 1.85+** (`rustc --version`). SQLite is compiled in (`rusqlite` +
 | `--db-path` | `jp-arb.sqlite` | Opportunity / trade / snapshot history |
 | `--binance-bnb-discount` | off | Use Binance 0.075% instead of 0.100% |
 | `--fee-mode` | `TakerTaker` | `TakerTaker` or `MakerTaker` |
+| `--cooldown-ms` | `2500` | Per-route paper-trade cooldown |
+| `--stale-secs` | `10` | Drop books older than this many seconds |
+| `--start-jpy-per-exchange` | `500000` | Starting paper JPY cash per venue |
+| `--start-coin-jpy-per-exchange` | `500000` | Starting paper coin value per venue |
 
 ```bash
 cargo run --release -- --demo --port 8080 --trade-size-jpy 50000 --min-net-bps 0 --db-path jp-arb.sqlite
 ```
+
+Runtime flags seed the process. After the first start, the Command Deck **Live Controls** persist in SQLite and hot-reload without a restart. An explicit CLI flag on a later start still overrides that one field and is written back, leaving the other persisted values intact.
 
 ## What you get
 
@@ -52,7 +58,20 @@ cargo run --release -- --demo --port 8080 --trade-size-jpy 50000 --min-net-bps 0
 - Cross-exchange **Buy(ExA) → Sell(ExB)** matrix, colour-coded after fees.
 - Paper portfolio pre-funded with virtual JPY + coin on every venue.
 - Command Deck UI served by Axum, with `/ws` snapshots every ~300 ms.
-- REST: `/api/state`, `/api/opportunities`, `/api/trades`, `/api/health`, `POST /api/paper/reset`.
+- Live **Settings** drawer and **Pause / Resume Paper** kill switch. Trade size, hurdle, fee mode, BNB discount, cooldown, staleness, daily max-loss cap, and paper start capital apply immediately and survive restarts.
+- REST: `/api/state`, `/api/opportunities`, `/api/trades`, `/api/health`, `POST /api/paper/reset`, `GET/PUT/POST /api/settings`, `POST /api/settings/reset`, `POST /api/paper/pause`.
+
+## Live controls
+
+Open the dashboard and click **Settings**. The slide-over is grouped into:
+
+| Section | Controls |
+| --- | --- |
+| Execution | Trade size ¥, min net spread (bps), fee mode, Binance BNB 25% discount |
+| Timing & Safety | Paper pause/resume, daily max loss cap ¥, cooldown ms, stale book timeout |
+| Paper Capital | Starting JPY / exchange and starting coin value / exchange (applied on **Reset paper**) |
+
+**Apply & Save** validates in the browser and on the server, writes `runtime_settings` in SQLite, and broadcasts the new values over `/ws` so every open tab stays in sync. If today's realized paper P&L (JST calendar day) falls to `-daily_max_loss_jpy` or below, the engine pauses paper trading, persists the pause, and shows the `pause_reason` on the Command Deck.
 
 ## Architecture
 
@@ -69,13 +88,14 @@ exchanges/*  --books-->  BookSink (RwLock)
 | Path | Role |
 | --- | --- |
 | `src/config.rs` | CLI + fee schedule |
+| `src/settings.rs` | Live runtime controls + validation |
 | `src/types.rs` | Domain types |
 | `src/orderbook.rs` | Sorted books + VWAP fills |
 | `src/exchanges/` | Venue feeds + `--demo` |
-| `src/arb.rs` | Route scanner + 10s staleness guard |
+| `src/arb.rs` | Route scanner + live staleness guard |
 | `src/paper.rs` | Pre-funded inventory simulator |
-| `src/storage.rs` | SQLite history |
-| `src/engine.rs` | Tokio tasks |
+| `src/storage.rs` | SQLite history + persisted runtime settings |
+| `src/engine.rs` | Tokio tasks + hot-reload |
 | `src/web/` | Axum + embedded Command Deck |
 
 Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechanics and the Rust concurrency model.
@@ -91,7 +111,7 @@ Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechan
 
 ## Safety notice
 
-**Phase 1 is paper-only.** The process never loads exchange API keys, never signs a request, and never submits an order. Spreads on screen are research output, not trade advice. Live books can be stale, crossed during circuit-break, or unreachable from your network; the scanner drops books older than 10 seconds, and `--demo` exists so you can still exercise the UI.
+**Phase 1 is paper-only.** The process never loads exchange API keys, never signs a request, and never submits an order. Spreads on screen are research output, not trade advice. Live books can be stale, crossed during circuit-break, or unreachable from your network; the scanner drops books older than the live `stale_secs` window (default 10), and `--demo` exists so you can still exercise the UI.
 
 Crypto trading can lose money. Pre-funded cross-exchange arb still carries inventory, operational, and venue risk. Do not treat paper P&L as a forecast.
 

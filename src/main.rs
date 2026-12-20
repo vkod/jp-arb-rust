@@ -4,9 +4,10 @@
 //! the Command Deck HTTP/WebSocket server. Open `http://localhost:8080`.
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use jp_arb_rust::config::Config;
 use jp_arb_rust::engine::{AppState, Engine};
+use jp_arb_rust::settings::CliOverrides;
 use jp_arb_rust::web;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -22,16 +23,19 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let config = Config::parse();
+    let matches = Config::command().get_matches();
+    let config = Config::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    let overrides = CliOverrides::from_matches(&matches);
     info!(
         port = config.port,
         demo = config.demo,
         trade_size_jpy = config.trade_size_jpy,
         db = %config.db_path.display(),
+        cli_overrides = overrides.any(),
         "starting jp-arb-rust Phase 1 (paper only)"
     );
 
-    let state = AppState::new(config)?;
+    let state = AppState::from_cli(config, overrides)?;
     let engine = Engine::new(state.clone());
     engine.spawn();
     state.note_task(); // axum accept loop

@@ -90,7 +90,7 @@ The scanner spends `--trade-size-jpy` on the buy venue, then sells **that same q
 
 ### 1.5 Staleness
 
-A frozen book is more dangerous than a missing book: it prints phantom arbs against a live venue. Every snapshot carries `updated_at`. `src/arb.rs` drops any route whose buy or sell book is older than `--stale-secs` (default 10).
+A frozen book is more dangerous than a missing book: it prints phantom arbs against a live venue. Every snapshot carries `updated_at`. `src/arb.rs` drops any route whose buy or sell book is older than the live `stale_secs` setting (CLI default 10). Changing that value in the Command Deck takes effect on the next scan.
 
 ### 1.6 Why paper P&L is not “free money”
 
@@ -120,7 +120,7 @@ You do not need unsafe code for this. The hot path is ordinary safe Rust.
 
 ### 2.2 Crate layout
 
-`src/main.rs` is thin: parse `Config`, build `AppState`, `Engine::spawn()`, `web::serve()`.
+`src/main.rs` is thin: parse `Config`, inspect which flags were passed on the command line, build `AppState` (SQLite settings + CLI overlays), `Engine::spawn()`, `web::serve()`.
 
 Library modules are documented with `//!` (module) and `///` (item) comments. `cargo doc --open` is a reasonable way to read the crate.
 
@@ -205,6 +205,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 Opportunities are rate-limited (one insert per route per 2 seconds). Snapshots of the full matrix land every 5 seconds so you can study multi-day spread history later.
 
+The same database also stores a single `runtime_settings` row: JSON for the live controls plus `updated_at_ms`. On startup the engine loads that row when it exists, otherwise it uses CLI defaults. An explicit command-line flag (`clap` `ValueSource::CommandLine`) overlays only that field and is saved back, so operators can still bump `--trade-size-jpy` without wiping a persisted fee mode or daily loss cap.
+
 ### 2.10 Serving the UI from the binary
 
 ```rust
@@ -220,19 +222,22 @@ Bind address defaults to `0.0.0.0` so the dashboard is reachable in containers; 
 1. `src/types.rs` — vocabulary.
 2. `src/orderbook.rs` + its tests — VWAP.
 3. `src/config.rs` — fees and rebates.
-4. `src/arb.rs` — one route quote.
-5. `src/paper.rs` — inventory accounting.
-6. `src/exchanges/demo.rs` — books without the network.
-7. `src/engine.rs` — how tasks meet.
-8. `src/web/mod.rs` — how the browser meets the engine.
-9. Live feeds last: each venue is a different wire protocol around the same `BookSink`.
+4. `src/settings.rs` — live controls, validation, CLI overlay.
+5. `src/arb.rs` — one route quote.
+6. `src/paper.rs` — inventory accounting.
+7. `src/exchanges/demo.rs` — books without the network.
+8. `src/engine.rs` — how tasks meet, and how settings hot-reload.
+9. `src/web/mod.rs` — how the browser meets the engine.
+10. Live feeds last: each venue is a different wire protocol around the same `BookSink`.
 
 ### 2.12 Exercises
 
-1. Change `--trade-size-jpy` from 50,000 to 500,000 and watch `depth_ok` flip on thinner books.
+1. Change trade size from ¥50,000 to ¥500,000 in **Settings** (or `--trade-size-jpy`) and watch `depth_ok` flip on thinner books.
 2. Toggle Maker-Taker on the dashboard and compare GMO buy routes — the rebate should lift net %.
 3. Run `--demo`, wait for a paper fill, then `POST /api/paper/reset` and confirm equity returns to start.
 4. Stop your network, restart without `--demo`, and watch feeds go red and reconnect with backoff.
 5. Open `jp-arb.sqlite` and `SELECT pair, net_pct, ts FROM spread_snapshots ORDER BY id DESC LIMIT 20`.
+6. Pause paper from the top bar, confirm fills stop, then `SELECT settings_json FROM runtime_settings` and restart — the pause should still be on.
+7. Set a tiny daily max-loss cap, force a losing paper clip in `--demo` with a negative `min_net_bps`, and watch the deck auto-pause with a `pause_reason`.
 
 Phase 1 stops at paper trading on purpose. Live order routing needs private keys, nonce handling, self-trade prevention, and a kill switch — a different crate, and a different risk review.

@@ -1,15 +1,17 @@
-//! SQLite persistence for opportunities, paper trades, and spread snapshots.
+//! SQLite persistence for opportunities, paper trades, spread snapshots, and
+//! live runtime settings.
 //!
 //! `rusqlite` is compiled with the `bundled` feature, so Windows and Linux
 //! builds do **not** need a system `libsqlite3`. The database file is local
 //! (`--db-path`); treat it as research history, not as a source of truth for
 //! live trading — Phase 1 never talks to a private exchange API.
 
+use crate::settings::{PersistedRuntime, RuntimeSettings};
 use crate::types::{FeeMode, PaperTrade, SpreadOpportunity};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -70,6 +72,11 @@ impl Store {
                 net_pct REAL NOT NULL,
                 net_jpy REAL NOT NULL,
                 fee_mode TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runtime_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                settings_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_opp_ts ON opportunities(ts);
             CREATE INDEX IF NOT EXISTS idx_trade_ts ON paper_trades(ts);
@@ -244,6 +251,63 @@ impl Store {
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM spread_snapshots", [], |r| r.get(0))?;
         Ok(n)
     }
+
+    /// Load persisted runtime settings, if a row exists.
+    pub fn load_runtime_settings(&self) -> Result<Option<PersistedRuntime>> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT settings_json FROM runtime_settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(text) => {
+                let parsed: PersistedRuntime =
+                    serde_json::from_str(&text).context("decoding runtime_settings JSON")?;
+                Ok(Some(parsed))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Upsert the single runtime-settings row.
+    pub fn save_runtime_settings(
+        &self,
+        settings: &RuntimeSettings,
+        pause_reason: Option<&str>,
+    ) -> Result<()> {
+        let payload = PersistedRuntime {
+            settings: settings.clone(),
+            pause_reason: pause_reason.map(str::to_string),
+        };
+        let json = serde_json::to_string(&payload)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO runtime_settings (id, settings_json, updated_at_ms)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                settings_json = excluded.settings_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// `updated_at_ms` of the persisted settings row, if any (tests).
+    pub fn runtime_settings_updated_at_ms(&self) -> Result<Option<i64>> {
+        let conn = self.conn.lock();
+        let ts: Option<i64> = conn
+            .query_row(
+                "SELECT updated_at_ms FROM runtime_settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(ts)
+    }
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -315,5 +379,35 @@ mod tests {
         assert_eq!(trades[0].id, "pt-test-1");
         assert!((trades[0].pnl_jpy - 5.0).abs() < 1e-9);
         assert_eq!(store.snapshot_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn runtime_settings_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.sqlite");
+        let settings = RuntimeSettings {
+            trade_size_jpy: 75_000.0,
+            min_net_bps: 4.0,
+            fee_mode: FeeMode::MakerTaker,
+            binance_bnb_discount: true,
+            cooldown_ms: 1_250,
+            stale_secs: 7,
+            paper_paused: true,
+            daily_max_loss_jpy: Some(12_000.0),
+            start_jpy_per_exchange: 250_000.0,
+            start_coin_jpy_per_exchange: 300_000.0,
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            assert!(store.load_runtime_settings().unwrap().is_none());
+            store
+                .save_runtime_settings(&settings, Some("Paused by operator"))
+                .unwrap();
+            assert!(store.runtime_settings_updated_at_ms().unwrap().is_some());
+        }
+        let store = Store::open(&path).unwrap();
+        let loaded = store.load_runtime_settings().unwrap().unwrap();
+        assert_eq!(loaded.settings, settings);
+        assert_eq!(loaded.pause_reason.as_deref(), Some("Paused by operator"));
     }
 }

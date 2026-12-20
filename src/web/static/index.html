@@ -15,8 +15,18 @@
     </div>
     <div class="pill" id="mode-pill"><span class="dot"></span><span id="mode-label">PAPER MODE · LIVE FEEDS</span></div>
     <div class="spacer"></div>
+    <button class="kill" id="pause-btn" type="button">Pause Paper</button>
+    <button class="btn settings-btn" id="settings-btn" type="button">
+      Settings
+      <span class="pause-badge hidden" id="pause-badge">PAUSED</span>
+    </button>
     <div class="clock">Snapshot <b id="clock">—</b> · uptime <b id="uptime">00:00:00</b></div>
   </header>
+
+  <div class="pause-banner hidden" id="pause-banner">
+    <b id="pause-banner-title">Paper trading paused</b>
+    <span id="pause-banner-reason">Operator kill switch is on.</span>
+  </div>
 
   <section class="kpis">
     <div class="kpi amber">
@@ -123,6 +133,85 @@
     <div class="spacer"></div>
     <div class="stat" id="dash-ws">dashboard ws: connecting</div>
   </footer>
+
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer" id="settings-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <h2>Live Controls</h2>
+        <p>Changes apply immediately and persist in SQLite across restarts.</p>
+      </div>
+      <button class="btn" id="settings-close" type="button">Close</button>
+    </div>
+    <form id="settings-form" novalidate>
+      <section class="ctrl exec">
+        <h3>Execution</h3>
+        <label>Trade Size ¥
+          <input id="set-trade-size" name="trade_size_jpy" type="number" min="1000" max="10000000" step="1000">
+          <small class="err" data-err="trade_size_jpy"></small>
+        </label>
+        <label>Min Net Spread bps
+          <input id="set-min-net" name="min_net_bps" type="number" min="-100" max="1000" step="0.1">
+          <small class="err" data-err="min_net_bps"></small>
+        </label>
+        <div class="field">
+          <span>Fee Mode</span>
+          <div class="tabs" id="settings-fee-tabs">
+            <button class="tab on" data-mode="TakerTaker" type="button">Taker-Taker</button>
+            <button class="tab" data-mode="MakerTaker" type="button">Maker-Taker</button>
+          </div>
+          <small class="err" data-err="fee_mode"></small>
+        </div>
+        <label class="check">
+          <input id="set-bnb" name="binance_bnb_discount" type="checkbox">
+          Binance BNB 25% Discount
+        </label>
+      </section>
+
+      <section class="ctrl safety">
+        <h3>Timing &amp; Safety</h3>
+        <div class="field">
+          <span>Paper Trading</span>
+          <button class="kill compact" id="drawer-pause-btn" type="button">Pause Paper</button>
+          <small class="hint" id="drawer-pause-reason"></small>
+        </div>
+        <label>Daily Max Loss Cap ¥
+          <input id="set-max-loss" name="daily_max_loss_jpy" type="number" min="1" step="100" placeholder="Unlimited">
+          <small class="hint">Leave empty for unlimited. Uses today's realized paper P&amp;L (JST).</small>
+          <small class="err" data-err="daily_max_loss_jpy"></small>
+        </label>
+        <label>Cooldown ms
+          <input id="set-cooldown" name="cooldown_ms" type="number" min="0" max="600000" step="50">
+          <small class="err" data-err="cooldown_ms"></small>
+        </label>
+        <label>Stale Book Timeout sec
+          <input id="set-stale" name="stale_secs" type="number" min="1" max="300" step="1">
+          <small class="err" data-err="stale_secs"></small>
+        </label>
+      </section>
+
+      <section class="ctrl capital">
+        <h3>Paper Capital</h3>
+        <label>Starting JPY / Exchange
+          <input id="set-start-jpy" name="start_jpy_per_exchange" type="number" min="0" max="100000000" step="1000">
+          <small class="err" data-err="start_jpy_per_exchange"></small>
+        </label>
+        <label>Starting Coin Value / Exchange
+          <input id="set-start-coin" name="start_coin_jpy_per_exchange" type="number" min="0" max="100000000" step="1000">
+          <small class="err" data-err="start_coin_jpy_per_exchange"></small>
+        </label>
+        <p class="note">These starting balances apply the next time you click <b>Reset paper</b>.</p>
+      </section>
+
+      <div class="drawer-actions">
+        <button class="btn primary" id="settings-save" type="submit">Apply &amp; Save</button>
+        <button class="btn" id="settings-reset" type="button">Reset to Defaults</button>
+      </div>
+      <div class="form-status" id="settings-status"></div>
+    </form>
+  </aside>
+
+  <div class="toast hidden" id="toast">Saved &amp; active</div>
   <script src="/app.js"></script>
 </body>
 </html>
