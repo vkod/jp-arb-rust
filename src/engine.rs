@@ -582,6 +582,9 @@ async fn scan_with_pairs(
                         net_pct: best.net_pct,
                         result: format!("LIVE {}", exec.outcome.as_str()),
                         pnl_jpy: Some(exec.realized_pnl_jpy),
+                        size_jpy: Some(live_fill_size_jpy(&exec, &best)),
+                        qty: Some(live_fill_qty(&exec, &best)),
+                        dynamically_sized: best.dynamically_sized,
                     },
                 );
             }
@@ -614,6 +617,9 @@ async fn scan_with_pairs(
                     net_pct: trade.net_pct,
                     result: "PAPER FILL".into(),
                     pnl_jpy: Some(trade.pnl_jpy),
+                    size_jpy: Some(trade.buy_jpy),
+                    qty: Some(trade.qty),
+                    dynamically_sized: best.dynamically_sized,
                 },
             );
             drop(paper);
@@ -784,6 +790,9 @@ fn maybe_log_opportunity(state: &AppState, opp: &SpreadOpportunity) {
         net_pct: opp.net_pct,
         result: result.into(),
         pnl_jpy: None,
+        size_jpy: Some(opp.clip_jpy()),
+        qty: Some(opp.qty),
+        dynamically_sized: opp.dynamically_sized,
     };
     // Dedupe identical route within the last few log rows.
     let log = state.inner.log.write();
@@ -797,6 +806,24 @@ fn maybe_log_opportunity(state: &AppState, opp: &SpreadOpportunity) {
     }
     drop(log);
     push_log(state, entry);
+}
+
+fn live_fill_qty(exec: &crate::live::LiveExecution, opp: &SpreadOpportunity) -> f64 {
+    if exec.buy_filled_qty > 0.0 {
+        exec.buy_filled_qty
+    } else if exec.requested_qty > 0.0 {
+        exec.requested_qty
+    } else {
+        opp.qty
+    }
+}
+
+fn live_fill_size_jpy(exec: &crate::live::LiveExecution, opp: &SpreadOpportunity) -> f64 {
+    if exec.buy_filled_qty > 0.0 && exec.buy_avg_price > 0.0 {
+        exec.buy_filled_qty * exec.buy_avg_price
+    } else {
+        opp.clip_jpy()
+    }
 }
 
 fn push_log(state: &AppState, entry: LogEntry) {
@@ -1202,5 +1229,45 @@ mod tests {
         assert!(route.trade_size_jpy + 1e-6 >= 100.0);
         assert!(route.trade_size_jpy < 1_500.0);
         assert!(!state.trades().is_empty());
+    }
+
+    #[tokio::test]
+    async fn log_entries_include_size_jpy_for_fills_and_opportunities() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("log-size.sqlite");
+        let state = AppState::new(test_config(&db)).unwrap();
+        state.set_paper_paused(true).unwrap();
+        publish_cross(&state, 250_000.0, 252_000.0);
+        scan_once(&state).await.unwrap();
+
+        let paused = state.dashboard_state().await;
+        let watch = paused
+            .log
+            .iter()
+            .find(|e| e.result == "WATCH" || e.result == "BELOW FEES")
+            .expect("paused scan should still log the opportunity");
+        let quoted = paused
+            .opportunities
+            .iter()
+            .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            .expect("quoted ETH route");
+        let watch_size = watch.size_jpy.expect("opportunity log size_jpy");
+        assert!((watch_size - quoted.clip_jpy()).abs() < 1.0);
+        assert!((watch.qty.expect("opportunity qty") - quoted.qty).abs() < 1e-9);
+        assert_eq!(watch.dynamically_sized, quoted.dynamically_sized);
+
+        state.set_paper_paused(false).unwrap();
+        scan_once(&state).await.unwrap();
+        let dash = state.dashboard_state().await;
+        let fill = dash
+            .log
+            .iter()
+            .find(|e| e.result == "PAPER FILL")
+            .expect("paper fill log row");
+        let trade = dash.trades.last().expect("paper trade");
+        let fill_size = fill.size_jpy.expect("paper fill size_jpy");
+        assert!((fill_size - trade.buy_jpy).abs() < 1e-6);
+        assert!((fill.qty.expect("paper fill qty") - trade.qty).abs() < 1e-9);
+        assert!(fill_size > 0.0);
     }
 }

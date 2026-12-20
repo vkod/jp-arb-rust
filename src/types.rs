@@ -623,6 +623,15 @@ pub struct LogEntry {
     pub result: String,
     /// Optional realized P&L for fills.
     pub pnl_jpy: Option<f64>,
+    /// JPY notional: filled `buy_jpy` for paper fills, or the evaluated clip for opportunities.
+    #[serde(default)]
+    pub size_jpy: Option<f64>,
+    /// Base quantity filled or quoted, when known.
+    #[serde(default)]
+    pub qty: Option<f64>,
+    /// `true` when the scanner chose a smaller clip than the configured ceiling.
+    #[serde(default)]
+    pub dynamically_sized: bool,
 }
 
 /// Top-of-book cell for the four-exchange strip.
@@ -747,5 +756,23 @@ mod tests {
             .supported_pairs()
             .any(|p| p == Pair::AdaJpy));
         assert_eq!(Exchange::Bitbank.supported_pairs().count(), 10);
+    }
+
+    #[test]
+    fn log_entry_deserializes_without_size_fields() {
+        let raw = r#"{
+            "ts": "2026-01-02T03:04:05Z",
+            "pair": "ETH/JPY",
+            "route": "Coincheck → GMO Coin",
+            "net_pct": 0.12,
+            "result": "WATCH",
+            "pnl_jpy": null
+        }"#;
+        let entry: LogEntry = serde_json::from_str(raw).expect("legacy log row");
+        assert_eq!(entry.pair, "ETH/JPY");
+        assert_eq!(entry.result, "WATCH");
+        assert!(entry.size_jpy.is_none());
+        assert!(entry.qty.is_none());
+        assert!(!entry.dynamically_sized);
     }
 }
