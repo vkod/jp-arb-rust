@@ -1,15 +1,18 @@
-//! SQLite persistence for opportunities, paper trades, and spread snapshots.
+//! SQLite persistence for opportunities, paper trades, live executions, settings, and spread snapshots.
 //!
 //! `rusqlite` is compiled with the `bundled` feature, so Windows and Linux
 //! builds do **not** need a system `libsqlite3`. The database file is local
 //! (`--db-path`); treat it as research history, not as a source of truth for
-//! live trading — Phase 1 never talks to a private exchange API.
+//! live trading. API keys are never stored here.
 
+use crate::live::LiveExecution;
+use crate::settings::RuntimeSettings;
 use crate::types::{FeeMode, PaperTrade, SpreadOpportunity};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
+use serde_json;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -71,9 +74,33 @@ impl Store {
                 net_jpy REAL NOT NULL,
                 fee_mode TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS live_executions (
+                id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                pair TEXT NOT NULL,
+                buy_exchange TEXT NOT NULL,
+                sell_exchange TEXT NOT NULL,
+                requested_qty REAL NOT NULL,
+                buy_order_id TEXT,
+                sell_order_id TEXT,
+                buy_status TEXT NOT NULL,
+                sell_status TEXT NOT NULL,
+                buy_filled_qty REAL NOT NULL,
+                sell_filled_qty REAL NOT NULL,
+                buy_avg_price REAL NOT NULL,
+                sell_avg_price REAL NOT NULL,
+                realized_pnl_jpy REAL NOT NULL,
+                outcome TEXT NOT NULL,
+                error_detail TEXT
+            );
+            CREATE TABLE IF NOT EXISTS runtime_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                payload TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_opp_ts ON opportunities(ts);
             CREATE INDEX IF NOT EXISTS idx_trade_ts ON paper_trades(ts);
             CREATE INDEX IF NOT EXISTS idx_snap_ts ON spread_snapshots(ts);
+            CREATE INDEX IF NOT EXISTS idx_live_ts ON live_executions(ts);
             ",
         )?;
         Ok(Self {
@@ -244,6 +271,109 @@ impl Store {
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM spread_snapshots", [], |r| r.get(0))?;
         Ok(n)
     }
+
+    /// Persist one live round-trip attempt. Never stores API keys.
+    pub fn insert_live_execution(&self, row: &LiveExecution) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO live_executions (
+                id, ts, pair, buy_exchange, sell_exchange, requested_qty,
+                buy_order_id, sell_order_id, buy_status, sell_status,
+                buy_filled_qty, sell_filled_qty, buy_avg_price, sell_avg_price,
+                realized_pnl_jpy, outcome, error_detail
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                row.id,
+                row.ts.to_rfc3339(),
+                row.pair.as_str(),
+                row.buy_exchange.display_name(),
+                row.sell_exchange.display_name(),
+                row.requested_qty,
+                row.buy_order_id,
+                row.sell_order_id,
+                row.buy_status,
+                row.sell_status,
+                row.buy_filled_qty,
+                row.sell_filled_qty,
+                row.buy_avg_price,
+                row.sell_avg_price,
+                row.realized_pnl_jpy,
+                row.outcome.as_str(),
+                row.error_detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load recent live executions (newest first).
+    pub fn recent_live_executions(&self, limit: usize) -> Result<Vec<LiveExecution>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, pair, buy_exchange, sell_exchange, requested_qty,
+                    buy_order_id, sell_order_id, buy_status, sell_status,
+                    buy_filled_qty, sell_filled_qty, buy_avg_price, sell_avg_price,
+                    realized_pnl_jpy, outcome, error_detail
+             FROM live_executions ORDER BY ts DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(LiveExecution {
+                id: row.get(0)?,
+                ts: parse_ts(&row.get::<_, String>(1)?),
+                pair: crate::types::Pair::parse_label(&row.get::<_, String>(2)?)
+                    .unwrap_or(crate::types::Pair::BtcJpy),
+                buy_exchange: row
+                    .get::<_, String>(3)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::BinanceJapan),
+                sell_exchange: row
+                    .get::<_, String>(4)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::GmoCoin),
+                requested_qty: row.get(5)?,
+                buy_order_id: row.get(6)?,
+                sell_order_id: row.get(7)?,
+                buy_status: row.get(8)?,
+                sell_status: row.get(9)?,
+                buy_filled_qty: row.get(10)?,
+                sell_filled_qty: row.get(11)?,
+                buy_avg_price: row.get(12)?,
+                sell_avg_price: row.get(13)?,
+                realized_pnl_jpy: row.get(14)?,
+                outcome: crate::live::LiveOutcome::parse(&row.get::<_, String>(15)?),
+                error_detail: row.get(16)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Persist runtime settings. `live_armed` is intentionally absent.
+    pub fn save_settings(&self, settings: &RuntimeSettings) -> Result<()> {
+        let conn = self.conn.lock();
+        let payload = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO runtime_settings (id, payload) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            params![payload],
+        )?;
+        Ok(())
+    }
+
+    /// Load persisted settings, if any.
+    pub fn load_settings(&self) -> Result<Option<RuntimeSettings>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT payload FROM runtime_settings WHERE id = 1")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let payload: String = row.get(0)?;
+            let settings: RuntimeSettings = serde_json::from_str(&payload)?;
+            return Ok(Some(settings));
+        }
+        Ok(None)
+    }
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -315,5 +445,44 @@ mod tests {
         assert_eq!(trades[0].id, "pt-test-1");
         assert!((trades[0].pnl_jpy - 5.0).abs() < 1e-9);
         assert_eq!(store.snapshot_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn live_execution_round_trip_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sqlite");
+        let store = Store::open(&path).unwrap();
+        let row = LiveExecution {
+            id: "lx-1".into(),
+            ts: Utc::now(),
+            pair: Pair::EthJpy,
+            buy_exchange: Exchange::GmoCoin,
+            sell_exchange: Exchange::Bitbank,
+            requested_qty: 0.2,
+            buy_order_id: Some("b1".into()),
+            sell_order_id: Some("s1".into()),
+            buy_status: "FILLED".into(),
+            sell_status: "FILLED".into(),
+            buy_filled_qty: 0.2,
+            sell_filled_qty: 0.2,
+            buy_avg_price: 250_000.0,
+            sell_avg_price: 250_400.0,
+            realized_pnl_jpy: 80.0,
+            outcome: crate::live::LiveOutcome::Filled,
+            error_detail: None,
+        };
+        store.insert_live_execution(&row).unwrap();
+        let loaded = store.recent_live_executions(10).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "lx-1");
+        assert_eq!(loaded[0].outcome, crate::live::LiveOutcome::Filled);
+
+        let settings = RuntimeSettings {
+            max_trade_jpy: 25_000.0,
+            ..RuntimeSettings::default()
+        };
+        store.save_settings(&settings).unwrap();
+        let got = store.load_settings().unwrap().unwrap();
+        assert!((got.max_trade_jpy - 25_000.0).abs() < 1e-9);
     }
 }

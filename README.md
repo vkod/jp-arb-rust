@@ -2,18 +2,24 @@
 
 Japan crypto arbitrage scanner, paper trader, and live **Command Deck** dashboard — all in one Rust binary.
 
-Phase 1 streams **public** order books from four FSA-registered Japanese exchanges, walks real depth (VWAP) for a configurable JPY clip, subtracts exact maker/taker fees (including negative maker rebates), and paper-trades any route that clears the hurdle. **No API keys. No real orders.**
+Phase 1 streams **public** order books from four FSA-registered Japanese exchanges, walks real depth (VWAP) for a configurable JPY clip, subtracts exact maker/taker fees (including negative maker rebates), and paper-trades any route that clears the hurdle.
+
+Phase 2 adds **authenticated** balance polling and optional live IOC/market execution for Binance Japan, GMO Coin, bitbank, and Coincheck. Live routing is behind a **double-lock**: the process must be started with `--live`, and the operator must still arm trading from the UI (`ARM_LIVE`). Every boot starts **DISARMED**.
 
 ## Quickstart
 
 ### Linux / macOS
 
 ```bash
-# Live public feeds (needs outbound HTTPS/WSS)
+# Live public feeds (needs outbound HTTPS/WSS) — paper only
 cargo run --release
 
 # Offline deterministic demo (always works, even without exchange reachability)
 cargo run --release -- --demo
+
+# Live-capable process (still boots DISARMED / paper until you arm from the UI)
+cp .env.example .env   # then fill in keys for ≥2 venues
+cargo run --release -- --live
 ```
 
 Open [http://localhost:8080](http://localhost:8080).
@@ -24,6 +30,9 @@ Open [http://localhost:8080](http://localhost:8080).
 cargo run --release
 # or
 cargo run --release -- --demo
+# or
+copy .env.example .env
+cargo run --release -- --live
 ```
 
 Then open [http://localhost:8080](http://localhost:8080).
@@ -38,13 +47,27 @@ Requires **Rust 1.85+** (`rustc --version`). SQLite is compiled in (`rusqlite` +
 | `--trade-size-jpy` | `50000` | Clip size used to walk both books |
 | `--min-net-bps` | `0` | Paper-trade hurdle in basis points (`1 bp = 0.01%`) |
 | `--demo` | off | Synthetic books, no exchange sockets |
-| `--db-path` | `jp-arb.sqlite` | Opportunity / trade / snapshot history |
+| `--live` | off | Load the live executor. Process still boots **DISARMED** |
+| `--db-path` | `jp-arb.sqlite` | Opportunity / trade / snapshot / live-execution history |
 | `--binance-bnb-discount` | off | Use Binance 0.075% instead of 0.100% |
 | `--fee-mode` | `TakerTaker` | `TakerTaker` or `MakerTaker` |
 
 ```bash
 cargo run --release -- --demo --port 8080 --trade-size-jpy 50000 --min-net-bps 0 --db-path jp-arb.sqlite
 ```
+
+## Credentials (env only)
+
+Copy [`.env.example`](.env.example) to `.env`. The optional file is loaded at startup. Keys are **never** written to SQLite, never returned by `/api/*` or `/ws`, and never logged (`Debug` redacts secrets).
+
+| Variable | Required for live venue | Default / notes |
+| --- | --- | --- |
+| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | Binance Japan | optional `BINANCE_BASE_URL` (default `https://api.binance.com`) |
+| `GMO_API_KEY` / `GMO_API_SECRET` | GMO Coin | optional `GMO_BASE_URL` (default `https://api.coin.z.com/private`) |
+| `BITBANK_API_KEY` / `BITBANK_API_SECRET` | bitbank | optional `BITBANK_BASE_URL` (default `https://api.bitbank.cc`) |
+| `COINCHECK_API_KEY` / `COINCHECK_API_SECRET` | Coincheck | optional `COINCHECK_BASE_URL` (default `https://coincheck.com`) |
+
+Authenticated balance polling starts when a venue's keys are present. Live orders fire only after `--live` **and** a successful arm.
 
 ## What you get
 
@@ -53,6 +76,7 @@ cargo run --release -- --demo --port 8080 --trade-size-jpy 50000 --min-net-bps 0
 - Paper portfolio pre-funded with virtual JPY + coin on every venue.
 - Command Deck UI served by Axum, with `/ws` snapshots every ~300 ms.
 - REST: `/api/state`, `/api/opportunities`, `/api/trades`, `/api/health`, `POST /api/paper/reset`.
+- Live: `POST /api/live/arm`, `POST /api/live/disarm`, `POST /api/live/kill`, `GET /api/live/orders`, `POST /api/live/sync-balances`, `GET/POST /api/settings`.
 
 ## Architecture
 
@@ -61,6 +85,8 @@ exchanges/*  --books-->  BookSink (RwLock)
                             |
                          arb scanner  --opps-->  paper trader
                             |                       |
+                            +---- live executor (only when ARMED)
+                            |
                          SQLite <-------------------+
                             |
                       dashboard snapshot --broadcast--> /ws + /api/state
@@ -69,16 +95,20 @@ exchanges/*  --books-->  BookSink (RwLock)
 | Path | Role |
 | --- | --- |
 | `src/config.rs` | CLI + fee schedule |
+| `src/credentials.rs` | Env-only API keys |
 | `src/types.rs` | Domain types |
 | `src/orderbook.rs` | Sorted books + VWAP fills |
 | `src/exchanges/` | Venue feeds + `--demo` |
+| `src/execution/` | HMAC-signed private REST + mock venue |
 | `src/arb.rs` | Route scanner + 10s staleness guard |
 | `src/paper.rs` | Pre-funded inventory simulator |
-| `src/storage.rs` | SQLite history |
+| `src/live.rs` | Double-lock arming, kill switch, leg-risk |
+| `src/settings.rs` | Runtime settings + SQLite persistence |
+| `src/storage.rs` | SQLite history (`live_executions` audit trail) |
 | `src/engine.rs` | Tokio tasks |
 | `src/web/` | Axum + embedded Command Deck |
 
-Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechanics and the Rust concurrency model.
+Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechanics, HMAC signing, and the Rust concurrency model.
 
 ## Public endpoints (no keys)
 
@@ -91,9 +121,11 @@ Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechan
 
 ## Safety notice
 
-**Phase 1 is paper-only.** The process never loads exchange API keys, never signs a request, and never submits an order. Spreads on screen are research output, not trade advice. Live books can be stale, crossed during circuit-break, or unreachable from your network; the scanner drops books older than 10 seconds, and `--demo` exists so you can still exercise the UI.
+**Without `--live`, this process never submits an order.** Even with `--live`, it boots in **PAPER MODE / DISARMED**. Arming requires typing `ARM_LIVE` in the Command Deck (or `POST /api/live/arm` with `{ "confirm": "ARM_LIVE" }`) and at least two venues with keys. `live_armed` is never restored across restarts.
 
-Crypto trading can lose money. Pre-funded cross-exchange arb still carries inventory, operational, and venue risk. Do not treat paper P&L as a forecast.
+The red **KILL SWITCH** immediately disarms, records a reason, and best-effort cancels tracked open orders. An unhedged leg (one side filled, the other failed or timed out), `max_consecutive_errors` exchange failures, or a breach of `daily_max_loss_jpy` also auto-disarms and raises a loud banner. Live clip size is checked against `max_trade_jpy` (default ¥50,000).
+
+This is real-money software. Cross-exchange arb still carries inventory, operational, latency, and venue risk. Partial fills can leave you long or short a coin. Use trade-only API keys, IP allow-lists, and size you can afford to lose. Spreads on screen are research output, not trade advice. Do not treat paper P&L as a forecast.
 
 ## Tests
 

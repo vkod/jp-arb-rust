@@ -525,6 +525,10 @@ pub struct DashboardState {
     pub log: Vec<LogEntry>,
     /// Recent paper trades.
     pub trades: Vec<PaperTrade>,
+    /// Runtime settings (never includes secrets).
+    pub settings: crate::settings::RuntimeSettings,
+    /// Live-trading status, venue balances, and recent live orders.
+    pub live: crate::live::LiveDashboard,
 }
 
 /// Top-of-book quote tagged with its pair.

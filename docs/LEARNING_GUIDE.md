@@ -161,7 +161,7 @@ Two channel types, two jobs:
 
 If you used `mpsc` from every feed into the scanner, you would have to merge four producers and handle back-pressure. `watch` on a generation counter is the smaller design.
 
-### 2.6 Traits without extra crates
+### 2.6 Traits without extra crates (feeds) and `async-trait` (execution)
 
 `ExchangeFeed` is a trait so the engine can spawn `Arc<dyn ExchangeFeed>`:
 
@@ -170,9 +170,11 @@ fn run<'a>(&'a self, sink: BookSink)
     -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 ```
 
-That boxed future is what the `async-trait` crate would generate. Writing it by hand keeps the dependency list small and shows what the sugar does.
+That boxed future is what the `async-trait` crate would generate. Writing it by hand keeps the market-data path explicit.
 
-Demo mode does **not** go through the trait; `DemoFeed::run` is a single task that publishes all venues. Same `BookSink`, same scanner.
+Phase 2's `ExecutionVenue` uses `#[async_trait]` because the private REST surface has several async methods (`fetch_balances`, `place_order`, `cancel_order`, `fetch_order`). The macro rewrites each `async fn` into the same `Pin<Box<dyn Future + Send>>` shape, which is what lets the live executor hold `HashMap<Exchange, Arc<dyn ExecutionVenue>>` and swap in `MockExecutionVenue` for tests.
+
+Demo mode does **not** go through the feed trait; `DemoFeed::run` is a single task that publishes all venues. Same `BookSink`, same scanner.
 
 ### 2.7 The order book as a sorted map
 
@@ -226,13 +228,59 @@ Bind address defaults to `0.0.0.0` so the dashboard is reachable in containers; 
 7. `src/engine.rs` — how tasks meet.
 8. `src/web/mod.rs` — how the browser meets the engine.
 9. Live feeds last: each venue is a different wire protocol around the same `BookSink`.
+10. `src/credentials.rs` + `src/execution/` — env keys and HMAC adapters.
+11. `src/live.rs` — arming, kill switch, concurrent legs, unhedged halt.
 
-### 2.12 Exercises
+### 2.12 HMAC request signing
+
+Every private venue in this crate authenticates with **HMAC-SHA256** and a hex digest. The shared primitive is `execution::sign::hmac_sha256_hex`. The *message* is venue-specific:
+
+| Venue | Signed payload | Auth headers |
+| --- | --- | --- |
+| Binance Japan | query string including `timestamp` and `recvWindow` | `X-MBX-APIKEY` + `signature=` |
+| GMO Coin | `timestamp + METHOD + path + body` | `API-KEY`, `API-TIMESTAMP`, `API-SIGN` |
+| bitbank | GET: `nonce + /v1/path?query` · POST: `nonce + json_body` | `ACCESS-KEY`, `ACCESS-NONCE`, `ACCESS-SIGNATURE` |
+| Coincheck | `nonce + full_url + body` | `ACCESS-KEY`, `ACCESS-NONCE`, `ACCESS-SIGNATURE` |
+
+Two rules keep signatures valid:
+
+1. **Sign the exact bytes you send.** GMO, bitbank, and Coincheck POST a JSON string that was serialized once; the same string is both the HMAC body and the HTTP body. Re-serializing with different key order or spacing produces a different MAC.
+2. **Never log the secret.** Credential `Debug` impls redact keys. Adapters store the secret privately and only emit the hex signature.
+
+Each adapter accepts an injectable `base_url`, so unit tests point at a local Axum mock, recompute the expected HMAC from the captured timestamp/nonce, and assert headers + payloads without touching a real exchange.
+
+### 2.13 Double-lock arming and the kill switch
+
+`--live` is necessary but not sufficient. The process always boots with `live_armed = false`. Arming requires:
+
+1. the `--live` CLI flag,
+2. `POST /api/live/arm` with `{ "confirm": "ARM_LIVE" }` (the UI modal asks you to type that token),
+3. at least two venues with configured keys.
+
+`live_armed` is **never** written to SQLite. A restart is always paper.
+
+`POST /api/live/kill` is the instant halt: clear the arm bit, persist/broadcast a `kill_reason`, and best-effort `cancel_order` every tracked working order.
+
+### 2.14 Leg-risk engineering
+
+Cross-exchange arb is two independent matching engines. The live executor submits both legs with `tokio::join!` and a 5-second per-leg timeout. After both futures settle:
+
+- both filled (≥99% of requested size) → `FILLED`, realized P&L recorded;
+- one side filled and the other rejected, timed out, or under-filled → `UNHEDGED_LEG`.
+
+An unhedged leg is the dangerous state: you are now long or short the coin on one venue. The engine **auto-disarms**, writes the exact fill quantities to `live_executions`, and raises a persistent red banner. No further live orders fire until a human inspects inventory and re-arms.
+
+A consecutive-error counter trips at `max_consecutive_errors`. Live realized P&L is also checked against `daily_max_loss_jpy`. Either breach disarms the same way.
+
+### 2.15 Exercises
 
 1. Change `--trade-size-jpy` from 50,000 to 500,000 and watch `depth_ok` flip on thinner books.
 2. Toggle Maker-Taker on the dashboard and compare GMO buy routes — the rebate should lift net %.
 3. Run `--demo`, wait for a paper fill, then `POST /api/paper/reset` and confirm equity returns to start.
 4. Stop your network, restart without `--demo`, and watch feeds go red and reconnect with backoff.
 5. Open `jp-arb.sqlite` and `SELECT pair, net_pct, ts FROM spread_snapshots ORDER BY id DESC LIMIT 20`.
+6. Start with `--live` and no keys, try Arm Live, and confirm the API rejects the request.
+7. Read `src/execution/sign.rs` tests and recompute one HMAC with `openssl dgst -sha256 -hmac`.
+8. Run `cargo test unhedged_leg_auto_disarms_and_alerts` and inspect the `UNHEDGED_LEG` row.
 
-Phase 1 stops at paper trading on purpose. Live order routing needs private keys, nonce handling, self-trade prevention, and a kill switch — a different crate, and a different risk review.
+Phase 2 can place real orders. Treat every arm as a production change: trade-only keys, small `max_trade_jpy`, and the kill switch within reach.

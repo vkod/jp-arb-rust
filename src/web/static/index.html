@@ -13,10 +13,22 @@
       Arb Deck
       <small>Japan cross-exchange arbitrage · Rust engine</small>
     </div>
-    <div class="pill" id="mode-pill"><span class="dot"></span><span id="mode-label">PAPER MODE · LIVE FEEDS</span></div>
+    <div class="pill paper" id="mode-pill"><span class="dot"></span><span id="mode-label">PAPER MODE · LIVE FEEDS</span></div>
+    <div class="live-actions">
+      <button class="btn arm" id="arm-btn" type="button">Arm Live</button>
+      <button class="btn disarm hidden" id="disarm-btn" type="button">Disarm</button>
+      <button class="btn kill hidden" id="kill-btn" type="button">KILL SWITCH</button>
+      <button class="btn" id="settings-btn" type="button">Settings</button>
+    </div>
     <div class="spacer"></div>
     <div class="clock">Snapshot <b id="clock">—</b> · uptime <b id="uptime">00:00:00</b></div>
   </header>
+
+  <div class="alert-banner hidden" id="halt-banner">
+    <b id="halt-title">LIVE HALTED</b>
+    <span id="halt-text"></span>
+    <button class="btn" id="halt-dismiss" type="button">Dismiss</button>
+  </div>
 
   <section class="kpis">
     <div class="kpi amber">
@@ -63,6 +75,17 @@
     </div>
 
     <div class="right-col">
+      <div class="panel bar-slate" id="venue-panel">
+        <div class="ph">
+          <h2>Live Venue Status &amp; Balances</h2>
+          <span class="tag">env keys only · secrets never leave the process</span>
+          <div class="right">
+            <button class="btn" id="sync-bal-btn" type="button">Sync balances</button>
+          </div>
+        </div>
+        <div class="venues" id="venue-rows"></div>
+      </div>
+
       <div class="panel bar-slate">
         <div class="ph">
           <h2>Paper-Trading Portfolio</h2>
@@ -90,19 +113,31 @@
         <div class="ph">
           <h2>Simulated Trades &amp; Opportunity Log</h2>
           <div class="right">
+            <div class="tabs" id="blotter-tabs">
+              <button class="tab on" data-blotter="paper" type="button">Paper / Log</button>
+              <button class="tab" data-blotter="live" type="button">Live Orders</button>
+            </div>
             <div class="tabs" id="fee-tabs">
               <button class="tab on" data-mode="TakerTaker" type="button">Taker-Taker</button>
               <button class="tab" data-mode="MakerTaker" type="button">Maker-Taker</button>
             </div>
-            <span class="badge paper">PAPER</span>
+            <span class="badge paper" id="blotter-badge">PAPER</span>
           </div>
         </div>
-        <div class="feed-scroll">
+        <div class="feed-scroll" id="paper-blotter">
           <table>
             <thead>
               <tr><th>Time</th><th>Pair</th><th>Route</th><th class="r">Net</th><th class="r">Result</th></tr>
             </thead>
             <tbody id="log-body"></tbody>
+          </table>
+        </div>
+        <div class="feed-scroll hidden" id="live-blotter">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Pair</th><th>Route</th><th>Buy / Sell IDs</th><th class="r">Fills</th><th class="r">Outcome</th></tr>
+            </thead>
+            <tbody id="live-body"></tbody>
           </table>
         </div>
       </div>
@@ -123,6 +158,41 @@
     <div class="spacer"></div>
     <div class="stat" id="dash-ws">dashboard ws: connecting</div>
   </footer>
+  <div class="modal hidden" id="arm-modal">
+    <div class="modal-card">
+      <h2>Arm live trading</h2>
+      <p class="warn-copy">This sends <b>real orders</b> with real funds. The process is currently disarmed. Confirm the limits below, then type <code>ARM_LIVE</code>.</p>
+      <ul class="arm-facts" id="arm-facts"></ul>
+      <label>Type ARM_LIVE to confirm
+        <input id="arm-confirm" type="text" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="modal-actions">
+        <button class="btn" id="arm-cancel" type="button">Cancel</button>
+        <button class="btn arm" id="arm-submit" type="button">Confirm arm</button>
+      </div>
+      <p class="err hidden" id="arm-error"></p>
+    </div>
+  </div>
+
+  <aside class="drawer hidden" id="settings-drawer">
+    <div class="drawer-card">
+      <div class="ph">
+        <h2>Settings · Live Controls</h2>
+        <button class="btn" id="settings-close" type="button">Close</button>
+      </div>
+      <form id="settings-form">
+        <h3>Timing &amp; Safety</h3>
+        <label>Trade size (JPY) <input name="trade_size_jpy" type="number" min="1000" step="1000"></label>
+        <label>Min net (bps) <input name="min_net_bps" type="number" step="0.1"></label>
+        <label>Cooldown (ms) <input name="cooldown_ms" type="number" min="100" step="100"></label>
+        <label>Daily max loss (JPY) <input name="daily_max_loss_jpy" type="number" min="1000" step="1000"></label>
+        <label>Max trade (JPY) <input name="max_trade_jpy" type="number" min="1000" max="5000000" step="1000"></label>
+        <label>Max consecutive errors <input name="max_consecutive_errors" type="number" min="1" max="20" step="1"></label>
+        <button class="btn arm" type="submit">Save settings</button>
+        <p class="err hidden" id="settings-error"></p>
+      </form>
+    </div>
+  </aside>
   <script src="/app.js"></script>
 </body>
 </html>

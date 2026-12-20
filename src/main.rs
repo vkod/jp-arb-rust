@@ -22,13 +22,16 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    jp_arb_rust::credentials::load_dotenv();
+
     let config = Config::parse();
     info!(
         port = config.port,
         demo = config.demo,
+        live_flag = config.live,
         trade_size_jpy = config.trade_size_jpy,
         db = %config.db_path.display(),
-        "starting jp-arb-rust Phase 1 (paper only)"
+        "starting jp-arb-rust (boots DISARMED / paper; live requires --live + ARM_LIVE)"
     );
 
     let state = AppState::new(config)?;

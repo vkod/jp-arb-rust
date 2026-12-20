@@ -1,4 +1,4 @@
-//! Tokio orchestration: feeds → scanner → paper trader → SQLite → broadcast.
+//! Tokio orchestration: feeds → scanner → paper trader → optional live executor → SQLite → broadcast.
 //!
 //! Concurrency sketch:
 //!
@@ -14,13 +14,17 @@
 
 use crate::arb::{best_opportunity, classify_net, scan_opportunities, SpreadClass};
 use crate::config::Config;
+use crate::credentials::CredentialStore;
 use crate::exchanges::binance::BinanceFeed;
 use crate::exchanges::bitbank::BitbankFeed;
 use crate::exchanges::coincheck::CoincheckFeed;
 use crate::exchanges::demo::DemoFeed;
 use crate::exchanges::gmo::GmoFeed;
 use crate::exchanges::{run_with_reconnect, BookSink, ExchangeFeed};
+use crate::execution::ExecutionVenue;
+use crate::live::{LiveController, LiveExecution};
 use crate::paper::{fallback_marks, marks_from_books, PaperEngine};
+use crate::settings::{RuntimeSettings, SettingsPatch};
 use crate::storage::Store;
 use crate::types::{
     BookQuote, DashboardState, EngineHealth, Exchange, FeeMode, LogEntry, Pair, PaperTrade,
@@ -61,16 +65,56 @@ struct AppStateInner {
     last_persist: RwLock<HashMap<String, Instant>>,
     last_snapshot: RwLock<Instant>,
     scans: AtomicU64,
+    settings: RwLock<RuntimeSettings>,
+    live: LiveController,
 }
 
 impl AppState {
     /// Construct state, open SQLite, and seed paper inventory with fallback marks.
+    /// Live trading always boots **DISARMED**.
     pub fn new(config: Config) -> Result<Self> {
         let store = Store::open(&config.db_path)?;
+        let live = LiveController::from_env(config.live, store.clone());
+        Self::from_parts(config, store, live)
+    }
+
+    /// Test constructor with injected credentials / venues. Still boots disarmed.
+    pub fn with_live(
+        config: Config,
+        credentials: CredentialStore,
+        venues: HashMap<Exchange, Arc<dyn ExecutionVenue>>,
+    ) -> Result<Self> {
+        let store = Store::open(&config.db_path)?;
+        let live = LiveController::new(config.live, credentials, venues, store.clone());
+        Self::from_parts(config, store, live)
+    }
+
+    fn from_parts(config: Config, store: Store, live: LiveController) -> Result<Self> {
         let mut paper = PaperEngine::new(&config);
         paper.seed_inventory(&fallback_marks());
         let (tx, _) = broadcast::channel(32);
-        let fee_mode = config.fee_mode();
+        let mut settings = store.load_settings()?.unwrap_or_else(|| {
+            RuntimeSettings::from_cli(
+                config.trade_size_jpy,
+                config.min_net_bps,
+                config.cooldown_ms,
+                config.fee_mode(),
+            )
+        });
+        if settings.validate().is_err() {
+            settings = RuntimeSettings::from_cli(
+                config.trade_size_jpy,
+                config.min_net_bps,
+                config.cooldown_ms,
+                config.fee_mode(),
+            );
+        }
+        let fee_mode = settings.fee_mode();
+        let mut config = config;
+        config.trade_size_jpy = settings.trade_size_jpy;
+        config.min_net_bps = settings.min_net_bps;
+        config.cooldown_ms = settings.cooldown_ms;
+        config.fee_mode = settings.fee_mode.clone();
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 config: RwLock::new(config),
@@ -91,6 +135,8 @@ impl AppState {
                 last_persist: RwLock::new(HashMap::new()),
                 last_snapshot: RwLock::new(Instant::now() - Duration::from_secs(60)),
                 scans: AtomicU64::new(0),
+                settings: RwLock::new(settings),
+                live,
             }),
         })
     }
@@ -136,6 +182,40 @@ impl AppState {
     /// Toggle fee mode from the dashboard.
     pub fn set_fee_mode(&self, mode: FeeMode) {
         *self.inner.fee_mode.write() = mode;
+        self.inner.settings.write().fee_mode = mode.as_str().into();
+        let _ = self.inner.store.save_settings(&self.settings());
+    }
+
+    /// Current runtime settings.
+    pub fn settings(&self) -> RuntimeSettings {
+        self.inner.settings.read().clone()
+    }
+
+    /// Apply a settings patch, persist, and sync CLI-facing config.
+    pub fn update_settings(&self, patch: &SettingsPatch) -> Result<RuntimeSettings> {
+        let next = self.settings().apply_patch(patch)?;
+        *self.inner.settings.write() = next.clone();
+        {
+            let mut cfg = self.inner.config.write();
+            cfg.trade_size_jpy = next.trade_size_jpy;
+            cfg.min_net_bps = next.min_net_bps;
+            cfg.cooldown_ms = next.cooldown_ms;
+            cfg.fee_mode = next.fee_mode.clone();
+        }
+        *self.inner.fee_mode.write() = next.fee_mode();
+        self.inner.store.save_settings(&next)?;
+        self.inner.live.check_daily_loss(&next);
+        Ok(next)
+    }
+
+    /// Live controller.
+    pub fn live(&self) -> &LiveController {
+        &self.inner.live
+    }
+
+    /// Recent live executions.
+    pub fn live_orders(&self) -> Vec<LiveExecution> {
+        self.inner.live.recent_orders()
     }
 
     /// Active fee mode.
@@ -216,6 +296,8 @@ impl AppState {
             portfolio,
             log: self.inner.log.read().iter().cloned().collect(),
             trades: self.inner.trades.read().clone(),
+            settings: self.settings(),
+            live: self.inner.live.dashboard(),
         }
     }
 
@@ -225,8 +307,15 @@ impl AppState {
         let connected = feeds.iter().filter(|f| f.connected).count();
         let reconnects = feeds.iter().map(|f| f.reconnects).sum();
         let (median, p99) = latency_stats(&self.inner.scan_latencies_ms.read());
+        let live = self.inner.live.dashboard();
         EngineHealth {
-            mode: if config.demo {
+            mode: if live.live_armed {
+                if config.demo {
+                    "LIVE ARMED · DEMO FEEDS".into()
+                } else {
+                    "LIVE ARMED · LIVE FEEDS".into()
+                }
+            } else if config.demo {
                 "PAPER MODE · DEMO FEEDS".into()
             } else {
                 "PAPER MODE · LIVE FEEDS".into()
@@ -298,6 +387,22 @@ impl Engine {
         let pub_state = state.clone();
         state.note_task();
         tokio::spawn(async move { publisher_loop(pub_state).await });
+
+        if state.live().configured_count() > 0 {
+            let bal_state = state.clone();
+            state.note_task();
+            tokio::spawn(async move { balance_poll_loop(bal_state).await });
+        }
+    }
+}
+
+async fn balance_poll_loop(state: AppState) {
+    // Immediate first sync, then every 12 seconds.
+    state.live().sync_balances().await;
+    let mut interval = tokio::time::interval(Duration::from_secs(12));
+    loop {
+        interval.tick().await;
+        state.live().sync_balances().await;
     }
 }
 
@@ -343,8 +448,38 @@ async fn scan_once(state: &AppState) -> Result<()> {
     }
 
     let fee_mode = state.fee_mode();
+    let settings = state.settings();
     let opps = scan_opportunities(&books, &config, fee_mode, now);
     *state.inner.opportunities.write() = opps.clone();
+
+    if let Some(best) = best_live_route(&opps, &settings) {
+        match state.live().try_execute(&best, &settings).await {
+            Ok(Some(exec)) => {
+                info!(
+                    pair = %exec.pair,
+                    outcome = exec.outcome.as_str(),
+                    "live execution"
+                );
+                push_log(
+                    state,
+                    LogEntry {
+                        ts: exec.ts,
+                        pair: exec.pair.as_str().into(),
+                        route: format!(
+                            "{} → {}",
+                            exec.buy_exchange.short_name(),
+                            exec.sell_exchange.short_name()
+                        ),
+                        net_pct: best.net_pct,
+                        result: format!("LIVE {}", exec.outcome.as_str()),
+                        pnl_jpy: Some(exec.realized_pnl_jpy),
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(err) => warn!(error = %err, "live execution failed"),
+        }
+    }
 
     // Paper-trade the best executable route that clears the hurdle.
     if let Some(best) = best_opportunity(&opps) {
@@ -412,6 +547,20 @@ async fn scan_once(state: &AppState) -> Result<()> {
     }
     state.inner.scans.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+fn best_live_route(
+    opps: &[SpreadOpportunity],
+    settings: &RuntimeSettings,
+) -> Option<SpreadOpportunity> {
+    opps.iter()
+        .filter(|o| o.depth_ok && o.net_pct + 1e-12 >= settings.min_net_pct())
+        .max_by(|a, b| {
+            a.net_pct
+                .partial_cmp(&b.net_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned()
 }
 
 fn maybe_log_opportunity(state: &AppState, opp: &SpreadOpportunity) {

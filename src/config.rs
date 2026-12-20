@@ -64,6 +64,11 @@ pub struct Config {
     /// Per-route paper-trade cooldown in milliseconds.
     #[arg(long, default_value_t = 2_500)]
     pub cooldown_ms: u64,
+
+    /// Enable the live-execution code path. The process still boots **DISARMED**.
+    /// Arming requires an explicit UI / API confirmation after start.
+    #[arg(long, default_value_t = false)]
+    pub live: bool,
 }
 
 impl Config {

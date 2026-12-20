@@ -6,6 +6,8 @@
 //! REST endpoints exist for curl, tests, and clients that cannot hold a socket.
 
 use crate::engine::AppState;
+use crate::live::ArmBody;
+use crate::settings::SettingsPatch;
 use crate::types::FeeMode;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -34,6 +36,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/paper/reset", post(api_paper_reset))
         .route("/api/fee-mode", post(api_fee_mode))
+        .route(
+            "/api/settings",
+            get(api_settings_get).post(api_settings_post),
+        )
+        .route("/api/live/arm", post(api_live_arm))
+        .route("/api/live/disarm", post(api_live_disarm))
+        .route("/api/live/kill", post(api_live_kill))
+        .route("/api/live/orders", get(api_live_orders))
+        .route("/api/live/sync-balances", post(api_live_sync_balances))
         .route("/ws", get(ws_upgrade))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -115,6 +126,54 @@ async fn api_fee_mode(State(state): State<AppState>, Json(body): Json<FeeModeBod
         )
             .into_response(),
     }
+}
+
+async fn api_settings_get(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.settings())
+}
+
+async fn api_settings_post(
+    State(state): State<AppState>,
+    Json(patch): Json<SettingsPatch>,
+) -> Response {
+    match state.update_settings(&patch) {
+        Ok(settings) => Json(serde_json::json!({"ok": true, "settings": settings})).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_live_arm(State(state): State<AppState>, Json(body): Json<ArmBody>) -> Response {
+    match state.live().arm(&body.confirm) {
+        Ok(()) => Json(state.live().dashboard()).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_live_disarm(State(state): State<AppState>) -> impl IntoResponse {
+    state.live().disarm("manual disarm");
+    Json(state.live().dashboard())
+}
+
+async fn api_live_kill(State(state): State<AppState>) -> impl IntoResponse {
+    let _ = state.live().kill("kill switch").await;
+    Json(state.live().dashboard())
+}
+
+async fn api_live_orders(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.live_orders())
+}
+
+async fn api_live_sync_balances(State(state): State<AppState>) -> impl IntoResponse {
+    state.live().sync_balances().await;
+    Json(state.live().dashboard())
 }
 
 async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
