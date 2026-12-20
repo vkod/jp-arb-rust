@@ -27,6 +27,8 @@ pub struct Config {
     /// Target notional in JPY used to walk both books (VWAP, not top-of-book).
     /// Runtime validation accepts clips from ¥100 so small paper tests work;
     /// live venues still enforce their own per-pair minimum order sizes.
+    /// The Command Deck `min_trade_jpy` floor (default ¥1,500) skips smaller
+    /// dynamically sized clips after start.
     #[arg(long, default_value_t = 50_000.0)]
     pub trade_size_jpy: f64,
 

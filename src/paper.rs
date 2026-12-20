@@ -118,6 +118,9 @@ impl PaperEngine {
         if !opp.depth_ok {
             return None;
         }
+        if opp.clip_jpy() + 1e-6 < settings.min_clip_jpy() {
+            return None;
+        }
         let hurdle_pct =
             (settings.min_net_bps + opp.book_age_buffer_bps - opp.rebalance_bonus_bps) / 100.0;
         if opp.net_pct + 1e-12 < hurdle_pct {
