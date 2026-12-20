@@ -13,13 +13,73 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// How often the background writer flushes a batch.
+const WRITER_FLUSH_MS: u64 = 250;
+/// Flush early once this many queued rows accumulate.
+const WRITER_BATCH_ROWS: usize = 32;
+
+enum WriteOp {
+    Opportunity(SpreadOpportunity),
+    Snapshot(SpreadOpportunity),
+    Flush(Sender<()>),
+    Shutdown,
+}
+
+struct WriterHandle {
+    tx: Sender<WriteOp>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WriterHandle {
+    fn spawn(path: PathBuf) -> Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let join = thread::Builder::new()
+            .name("sqlite-writer".into())
+            .spawn(move || writer_loop(path, rx))
+            .context("spawning sqlite writer thread")?;
+        Ok(Self {
+            tx,
+            join: Mutex::new(Some(join)),
+        })
+    }
+
+    fn send(&self, op: WriteOp) {
+        let _ = self.tx.send(op);
+    }
+
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WriteOp::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    fn shutdown(&self) {
+        self.flush();
+        let _ = self.tx.send(WriteOp::Shutdown);
+        if let Some(handle) = self.join.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WriterHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
 /// Thread-safe SQLite handle. rusqlite connections are `Send` but not `Sync`.
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    writer: Arc<WriterHandle>,
 }
 
 impl Store {
@@ -106,11 +166,18 @@ impl Store {
         )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::new(WriterHandle::spawn(path.as_ref().to_path_buf())?),
         })
     }
 
-    /// Persist a detected opportunity.
+    /// Queue a detected opportunity for the batched background writer.
     pub fn insert_opportunity(&self, opp: &SpreadOpportunity) -> Result<()> {
+        self.writer.send(WriteOp::Opportunity(opp.clone()));
+        Ok(())
+    }
+
+    /// Persist a detected opportunity on the caller thread (tests / fallback).
+    pub fn insert_opportunity_sync(&self, opp: &SpreadOpportunity) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO opportunities (
@@ -164,8 +231,14 @@ impl Store {
         Ok(())
     }
 
-    /// Persist one matrix cell as a time-series snapshot.
+    /// Queue one matrix cell for the batched background writer.
     pub fn insert_snapshot(&self, opp: &SpreadOpportunity) -> Result<()> {
+        self.writer.send(WriteOp::Snapshot(opp.clone()));
+        Ok(())
+    }
+
+    /// Persist one snapshot on the caller thread (tests / fallback).
+    pub fn insert_snapshot_sync(&self, opp: &SpreadOpportunity) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO spread_snapshots (
@@ -185,8 +258,15 @@ impl Store {
         Ok(())
     }
 
+    /// Flush queued opportunity / snapshot writes and wait for the writer.
+    pub fn flush(&self) -> Result<()> {
+        self.writer.flush();
+        Ok(())
+    }
+
     /// Load the most recent opportunities (newest first).
     pub fn recent_opportunities(&self, limit: usize) -> Result<Vec<SpreadOpportunity>> {
+        self.flush()?;
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT ts, pair, buy_exchange, sell_exchange, trade_size_jpy, qty,
@@ -217,6 +297,11 @@ impl Store {
                 fee_mode: FeeMode::parse_label(&row.get::<_, String>(12)?)
                     .unwrap_or(FeeMode::TakerTaker),
                 depth_ok: row.get::<_, i64>(13)? != 0,
+                effective_trade_size_jpy: row.get(4)?,
+                dynamically_sized: false,
+                rebalance_bonus_bps: 0.0,
+                book_age_buffer_bps: 0.0,
+                effective_min_net_bps: 0.0,
             })
         })?;
         let mut out = Vec::new();
@@ -268,6 +353,7 @@ impl Store {
 
     /// Count rows in `spread_snapshots` (used by tests).
     pub fn snapshot_count(&self) -> Result<i64> {
+        self.flush()?;
         let conn = self.conn.lock();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM spread_snapshots", [], |r| r.get(0))?;
         Ok(n)
@@ -415,6 +501,104 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+fn writer_loop(path: PathBuf, rx: Receiver<WriteOp>) {
+    let conn = match Connection::open(&path) {
+        Ok(conn) => conn,
+        Err(_) => return,
+    };
+    let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    let mut batch: Vec<WriteOp> = Vec::new();
+    let mut last_flush = Instant::now();
+    loop {
+        let timeout = Duration::from_millis(WRITER_FLUSH_MS)
+            .saturating_sub(last_flush.elapsed())
+            .max(Duration::from_millis(5));
+        match rx.recv_timeout(timeout) {
+            Ok(WriteOp::Shutdown) => {
+                let _ = flush_batch(&conn, &mut batch);
+                break;
+            }
+            Ok(WriteOp::Flush(ack)) => {
+                let _ = flush_batch(&conn, &mut batch);
+                last_flush = Instant::now();
+                let _ = ack.send(());
+            }
+            Ok(op) => {
+                batch.push(op);
+                if batch.len() >= WRITER_BATCH_ROWS {
+                    let _ = flush_batch(&conn, &mut batch);
+                    last_flush = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !batch.is_empty() {
+                    let _ = flush_batch(&conn, &mut batch);
+                }
+                last_flush = Instant::now();
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = flush_batch(&conn, &mut batch);
+                break;
+            }
+        }
+    }
+}
+
+fn flush_batch(conn: &Connection, batch: &mut Vec<WriteOp>) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for op in batch.drain(..) {
+        match op {
+            WriteOp::Opportunity(opp) => {
+                tx.execute(
+                    "INSERT INTO opportunities (
+                        ts, pair, buy_exchange, sell_exchange, trade_size_jpy, qty,
+                        buy_vwap, sell_vwap, gross_pct, fee_pct, net_pct, net_jpy, fee_mode, depth_ok
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                    params![
+                        opp.ts.to_rfc3339(),
+                        opp.pair.as_str(),
+                        opp.buy_exchange.display_name(),
+                        opp.sell_exchange.display_name(),
+                        opp.trade_size_jpy,
+                        opp.qty,
+                        opp.buy_vwap,
+                        opp.sell_vwap,
+                        opp.gross_pct,
+                        opp.fee_pct,
+                        opp.net_pct,
+                        opp.net_jpy,
+                        opp.fee_mode.as_str(),
+                        opp.depth_ok as i64,
+                    ],
+                )?;
+            }
+            WriteOp::Snapshot(opp) => {
+                tx.execute(
+                    "INSERT INTO spread_snapshots (
+                        ts, pair, buy_exchange, sell_exchange, gross_pct, net_pct, net_jpy, fee_mode
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![
+                        opp.ts.to_rfc3339(),
+                        opp.pair.as_str(),
+                        opp.buy_exchange.display_name(),
+                        opp.sell_exchange.display_name(),
+                        opp.gross_pct,
+                        opp.net_pct,
+                        opp.net_jpy,
+                        opp.fee_mode.as_str(),
+                    ],
+                )?;
+            }
+            WriteOp::Flush(_) | WriteOp::Shutdown => {}
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +620,11 @@ mod tests {
             net_jpy: 5.0,
             fee_mode: FeeMode::TakerTaker,
             depth_ok: true,
+            effective_trade_size_jpy: 50_000.0,
+            dynamically_sized: false,
+            rebalance_bonus_bps: 0.0,
+            book_age_buffer_bps: 0.0,
+            effective_min_net_bps: 0.0,
         }
     }
 
@@ -481,6 +670,25 @@ mod tests {
     }
 
     #[test]
+    fn batched_writer_flushes_opportunities_and_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch.sqlite");
+        let store = Store::open(&path).unwrap();
+        let opp = sample_opp();
+        for _ in 0..5 {
+            store.insert_opportunity(&opp).unwrap();
+            store.insert_snapshot(&opp).unwrap();
+        }
+        store.flush().unwrap();
+        assert_eq!(store.recent_opportunities(10).unwrap().len(), 5);
+        assert_eq!(store.snapshot_count().unwrap(), 5);
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.recent_opportunities(10).unwrap().len(), 5);
+        assert_eq!(reopened.snapshot_count().unwrap(), 5);
+    }
+
+    #[test]
     fn runtime_settings_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.sqlite");
@@ -497,6 +705,10 @@ mod tests {
             start_coin_jpy_per_exchange: 300_000.0,
             max_trade_jpy: 40_000.0,
             max_consecutive_errors: 4,
+            dynamic_sizing: true,
+            rebalance_skew_bps: 5.0,
+            hard_leg_first: true,
+            book_age_buffer_bps_per_100ms: 0.5,
         };
         {
             let store = Store::open(&path).unwrap();

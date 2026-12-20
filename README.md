@@ -41,7 +41,7 @@ Requires **Rust 1.85+** (`rustc --version`). SQLite is compiled in (`rusqlite` +
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--port` | `8080` (or `PORT`) | Dashboard / API port |
-| `--trade-size-jpy` | `50000` | Clip size used to walk both books |
+| `--trade-size-jpy` | `50000` | Clip size used to walk both books (runtime floor ¥100) |
 | `--min-net-bps` | `0` | Paper-trade hurdle in basis points (`1 bp = 0.01%`) |
 | `--demo` | off | Synthetic books, no exchange sockets |
 | `--live` | off | Load the live executor. Process still boots **DISARMED** |
@@ -74,7 +74,7 @@ Authenticated balance polling starts when a venue's keys are present. Live order
 
 ## What you get
 
-- Live L2 books for `BTC/JPY`, `ETH/JPY`, `XRP/JPY`, `SOL/JPY`, `DOGE/JPY` on Binance Japan, GMO Coin, bitbank, and Coincheck.
+- Live L2 books for `BTC/JPY`, `ETH/JPY`, `XRP/JPY`, `SOL/JPY`, `DOGE/JPY`, `ADA/JPY`, `LINK/JPY`, `AVAX/JPY`, `LTC/JPY`, and `SUI/JPY` on Binance Japan, GMO Coin, bitbank, and Coincheck. Each feed subscribes only to pairs that venue actually lists.
 - Cross-exchange **Buy(ExA) → Sell(ExB)** matrix, colour-coded after fees.
 - Paper portfolio pre-funded with virtual JPY + coin on every venue.
 - Command Deck UI served by Axum, with `/ws` snapshots every ~300 ms. Japanese UI loads automatically when the browser's first preferred language is Japanese (`?lang=ja` / `?lang=en` or the EN / 日本語 toggle also work).
@@ -122,7 +122,7 @@ exchanges/*  --books-->  BookSink (RwLock)
 | `src/engine.rs` | Tokio tasks + hot-reload |
 | `src/web/` | Axum + embedded Command Deck |
 
-Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechanics and the Rust concurrency model.
+Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechanics and the Rust concurrency model. Tokyo deploys: [`docs/DEPLOY_AWS_TOKYO.md`](docs/DEPLOY_AWS_TOKYO.md).
 
 ## Public endpoints (no keys)
 

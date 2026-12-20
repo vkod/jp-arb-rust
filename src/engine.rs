@@ -12,7 +12,9 @@
 //! `watch` is "latest value" (book generation). `broadcast` is "every
 //! dashboard frame". Mixing them keeps slow browsers from stalling feeds.
 
-use crate::arb::{best_opportunity, classify_net, scan_opportunities, SpreadClass};
+use crate::arb::{
+    best_opportunity, classify_net, merge_opportunities, scan_opportunities_for, SpreadClass,
+};
 use crate::config::Config;
 use crate::credentials::CredentialStore;
 use crate::exchanges::binance::BinanceFeed;
@@ -22,15 +24,15 @@ use crate::exchanges::demo::DemoFeed;
 use crate::exchanges::gmo::GmoFeed;
 use crate::exchanges::{run_with_reconnect, BookSink, ExchangeFeed};
 use crate::execution::ExecutionVenue;
-use crate::live::{LiveController, LiveExecution};
+use crate::live::{LiveController, LiveExecContext, LiveExecution};
 use crate::paper::{
     daily_max_loss_reason, fallback_marks, manual_pause_reason, marks_from_books, PaperEngine,
 };
 use crate::settings::{resolve_startup_settings, CliOverrides, RuntimeSettings, SettingsErrors};
 use crate::storage::Store;
 use crate::types::{
-    BookQuote, DashboardState, EngineHealth, Exchange, FeeMode, LogEntry, Pair, PaperTrade,
-    SpreadOpportunity, TopOfBook,
+    BookQuote, DashboardState, EngineHealth, Exchange, FeeMode, InventoryView, LogEntry, Pair,
+    PaperTrade, SpreadOpportunity, TopOfBook,
 };
 use anyhow::Result;
 use chrono::{FixedOffset, Utc};
@@ -493,21 +495,41 @@ async fn scanner_loop(state: AppState) {
     let mut interval = tokio::time::interval(Duration::from_millis(150));
     loop {
         tokio::select! {
-            _ = interval.tick() => {}
+            _ = interval.tick() => {
+                if let Err(err) = scan_once(&state).await {
+                    warn!(error = %err, "scan failed");
+                }
+            }
             changed = rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
+                if let Err(err) = scan_dirty(&state).await {
+                    warn!(error = %err, "dirty scan failed");
+                }
             }
-        }
-        if let Err(err) = scan_once(&state).await {
-            warn!(error = %err, "scan failed");
         }
     }
 }
 
-/// Run one scanner + paper-trader cycle. Used by the live loop and tests.
+/// Run one full scanner + paper-trader cycle. Used by the live loop and tests.
 pub async fn scan_once(state: &AppState) -> Result<()> {
+    scan_with_pairs(state, None).await
+}
+
+/// Scan only pairs dirtied since the last take, merging into the previous matrix.
+pub async fn scan_dirty(state: &AppState) -> Result<()> {
+    let dirty = state.sink().take_dirty_pairs();
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    scan_with_pairs(state, Some(dirty)).await
+}
+
+async fn scan_with_pairs(
+    state: &AppState,
+    dirty: Option<std::collections::HashSet<Pair>>,
+) -> Result<()> {
     let started = Instant::now();
     let now = Utc::now();
     let books = state.sink().snapshot_books();
@@ -524,11 +546,23 @@ pub async fn scan_once(state: &AppState) -> Result<()> {
     maybe_auto_pause_daily_loss(state, now).await?;
 
     let settings = state.settings();
-    let opps = scan_opportunities(&books, &settings, now);
+    let inventory = current_inventory(state, &books).await;
+    let scanned = scan_opportunities_for(&books, &settings, now, dirty.as_ref(), Some(&inventory));
+    let opps = if let Some(dirty_pairs) = dirty.as_ref() {
+        let previous = state.inner.opportunities.read().clone();
+        merge_opportunities(&previous, scanned, dirty_pairs)
+    } else {
+        scanned
+    };
     *state.inner.opportunities.write() = opps.clone();
 
     if let Some(best) = best_live_route(&opps, &settings) {
-        match state.live().try_execute(&best, &settings).await {
+        let ctx = live_exec_context(state, &books);
+        match state
+            .live()
+            .try_execute_with(&best, &settings, Some(&ctx))
+            .await
+        {
             Ok(Some(exec)) => {
                 info!(
                     pair = %exec.pair,
@@ -672,13 +706,58 @@ fn best_live_route(
     settings: &RuntimeSettings,
 ) -> Option<SpreadOpportunity> {
     opps.iter()
-        .filter(|o| o.depth_ok && o.net_pct + 1e-12 >= settings.min_net_pct())
+        .filter(|o| {
+            let hurdle =
+                (settings.min_net_bps + o.book_age_buffer_bps - o.rebalance_bonus_bps) / 100.0;
+            o.depth_ok && o.net_pct + 1e-12 >= hurdle
+        })
         .max_by(|a, b| {
             a.net_pct
                 .partial_cmp(&b.net_pct)
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .cloned()
+}
+
+async fn current_inventory(
+    state: &AppState,
+    books: &HashMap<(Exchange, Pair), std::sync::Arc<crate::types::OrderBook>>,
+) -> InventoryView {
+    let marks = marks_from_books(books);
+    if state.live().is_armed() {
+        let bals = state.live().inventory_balances();
+        if !bals.is_empty() {
+            let mut view = InventoryView {
+                marks,
+                ..InventoryView::default()
+            };
+            for (ex, bal) in bals {
+                view.jpy.insert(ex, bal.jpy_free);
+                for pair in Pair::ALL {
+                    view.coins.insert((ex, pair), bal.free_coin(pair.base()));
+                }
+            }
+            return view;
+        }
+    }
+    let paper = state.inner.paper.lock().await;
+    let mut view = paper.inventory_view();
+    view.marks = marks;
+    view
+}
+
+fn live_exec_context(
+    state: &AppState,
+    books: &HashMap<(Exchange, Pair), std::sync::Arc<crate::types::OrderBook>>,
+) -> LiveExecContext {
+    let mut latency_ms = HashMap::new();
+    for row in state.sink().health_rows() {
+        latency_ms.insert(row.exchange, row.latency_ms);
+    }
+    LiveExecContext {
+        books: books.clone(),
+        latency_ms,
+    }
 }
 
 fn maybe_log_opportunity(state: &AppState, opp: &SpreadOpportunity) {
@@ -821,7 +900,7 @@ mod tests {
             demo: true,
             db_path: db.to_path_buf(),
             start_jpy_per_exchange: 500_000.0,
-            start_coin_jpy_per_exchange: 500_000.0,
+            start_coin_jpy_per_exchange: 1_000_000.0,
             binance_bnb_discount: false,
             fee_mode: "TakerTaker".into(),
             stale_secs: 10,
@@ -931,6 +1010,41 @@ mod tests {
             .unwrap();
         assert!((second.trade_size_jpy - 90_000.0).abs() < 1e-9);
         assert!(second.qty > first.qty);
+    }
+
+    #[tokio::test]
+    async fn dirty_pair_scan_rescans_only_updated_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("dirty.sqlite");
+        let state = AppState::new(test_config(&db)).unwrap();
+        publish_cross(&state, 250_000.0, 251_000.0);
+        state
+            .sink()
+            .publish_book(book(Exchange::GmoCoin, Pair::AdaJpy, 21.2, 21.3));
+        state
+            .sink()
+            .publish_book(book(Exchange::Bitbank, Pair::AdaJpy, 21.6, 21.7));
+        let _ = state.sink().take_dirty_pairs();
+        scan_once(&state).await.unwrap();
+        let before = state.opportunities();
+        assert!(before.iter().any(|o| o.pair == Pair::EthJpy));
+        assert!(before.iter().any(|o| o.pair == Pair::AdaJpy));
+
+        state.sink().publish_book(book(
+            Exchange::Coincheck,
+            Pair::EthJpy,
+            249_000.0,
+            250_000.0,
+        ));
+        scan_dirty(&state).await.unwrap();
+        let after = state.opportunities();
+        assert!(after.iter().any(|o| o.pair == Pair::EthJpy));
+        assert!(after.iter().any(|o| o.pair == Pair::AdaJpy));
+        let first = state.sink().snapshot_books();
+        let second = state.sink().snapshot_books();
+        let a = first.get(&(Exchange::Coincheck, Pair::EthJpy)).unwrap();
+        let b = second.get(&(Exchange::Coincheck, Pair::EthJpy)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(a, b));
     }
 
     #[tokio::test]

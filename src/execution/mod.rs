@@ -168,6 +168,10 @@ pub fn private_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .user_agent("jp-arb-rust/0.2 (live execution)")
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
         .build()
         .expect("reqwest private client")
 }
@@ -222,9 +226,9 @@ pub fn fmt_qty(qty: f64) -> String {
 
 /// Format a JPY price with pair-aware decimals.
 pub fn fmt_price(pair: Pair, price: f64) -> String {
-    match pair {
-        Pair::XrpJpy | Pair::DogeJpy => format!("{price:.3}"),
-        _ => format!("{:.0}", price.round()),
+    match pair.price_decimals() {
+        0 => format!("{:.0}", price.round()),
+        d => format!("{price:.d$}"),
     }
 }
 

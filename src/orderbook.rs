@@ -291,6 +291,115 @@ pub fn vwap_sell(book: &OrderBook, qty: f64) -> Option<DepthFill> {
     OrderBookEngine::from_snapshot(book).effective_sell_price(qty)
 }
 
+/// Result of walking buy asks and sell bids together up to a JPY ceiling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipWalk {
+    /// Base quantity filled on both sides.
+    pub qty: f64,
+    /// Buy-side VWAP.
+    pub buy_vwap: f64,
+    /// Sell-side VWAP.
+    pub sell_vwap: f64,
+    /// Buy notional in JPY (pre-fee).
+    pub buy_notional: f64,
+    /// Sell notional in JPY (pre-fee).
+    pub sell_notional: f64,
+    /// `true` when the walk spent the full requested ceiling (or exhausted a still-profitable book at the ceiling).
+    pub complete: bool,
+}
+
+/// Visible taking-side quantity up to `target_qty`.
+pub fn visible_qty(levels: &[PriceLevel], target_qty: f64) -> f64 {
+    if target_qty <= 0.0 {
+        return 0.0;
+    }
+    let mut seen = 0.0;
+    for level in levels {
+        if seen + 1e-12 >= target_qty {
+            break;
+        }
+        seen += level.qty.max(0.0);
+    }
+    seen
+}
+
+/// Walk buy-venue asks and sell-venue bids together, stopping when the next
+/// slice is no longer profitable after fees or the JPY ceiling is reached.
+///
+/// `min_unit_edge` is the minimum `sell*(1-sell_fee) - buy*(1+buy_fee)` in JPY
+/// per coin. Pass `0.0` to require a strictly positive marginal edge.
+pub fn walk_optimal_clip(
+    buy_book: &OrderBook,
+    sell_book: &OrderBook,
+    ceiling_jpy: f64,
+    buy_fee: f64,
+    sell_fee: f64,
+    min_unit_edge: f64,
+) -> Option<ClipWalk> {
+    if ceiling_jpy <= 0.0 || buy_book.asks.is_empty() || sell_book.bids.is_empty() {
+        return None;
+    }
+    let mut ask_i = 0usize;
+    let mut bid_i = 0usize;
+    let mut ask_left = buy_book.asks[0].qty;
+    let mut bid_left = sell_book.bids[0].qty;
+    let mut remaining_jpy = ceiling_jpy;
+    let mut qty = 0.0;
+    let mut buy_notional = 0.0;
+    let mut sell_notional = 0.0;
+
+    while remaining_jpy > 1.0 && ask_i < buy_book.asks.len() && bid_i < sell_book.bids.len() {
+        if ask_left <= QTY_EPS {
+            ask_i += 1;
+            if ask_i >= buy_book.asks.len() {
+                break;
+            }
+            ask_left = buy_book.asks[ask_i].qty;
+            continue;
+        }
+        if bid_left <= QTY_EPS {
+            bid_i += 1;
+            if bid_i >= sell_book.bids.len() {
+                break;
+            }
+            bid_left = sell_book.bids[bid_i].qty;
+            continue;
+        }
+        let buy_px = buy_book.asks[ask_i].price;
+        let sell_px = sell_book.bids[bid_i].price;
+        if buy_px <= 0.0 || sell_px <= 0.0 {
+            break;
+        }
+        let unit_edge = sell_px * (1.0 - sell_fee) - buy_px * (1.0 + buy_fee);
+        if unit_edge <= min_unit_edge {
+            break;
+        }
+        let max_by_budget = remaining_jpy / buy_px;
+        let take = ask_left.min(bid_left).min(max_by_budget);
+        if take <= QTY_EPS {
+            break;
+        }
+        qty += take;
+        buy_notional += take * buy_px;
+        sell_notional += take * sell_px;
+        remaining_jpy -= take * buy_px;
+        ask_left -= take;
+        bid_left -= take;
+    }
+
+    if qty <= QTY_EPS {
+        return None;
+    }
+    Some(ClipWalk {
+        qty,
+        buy_vwap: buy_notional / qty,
+        sell_vwap: sell_notional / qty,
+        buy_notional,
+        sell_notional,
+        complete: remaining_jpy <= 1.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +479,55 @@ mod tests {
         assert!(book.is_stale(later, chrono::Duration::seconds(10)));
         let soon = book.updated_at() + chrono::Duration::seconds(3);
         assert!(!book.is_stale(soon, chrono::Duration::seconds(10)));
+    }
+
+    #[test]
+    fn optimal_clip_stops_when_marginal_edge_dies() {
+        let ts = Utc.with_ymd_and_hms(2026, 12, 20, 2, 0, 0).unwrap();
+        let buy = OrderBook {
+            exchange: Exchange::Coincheck,
+            pair: Pair::EthJpy,
+            bids: vec![PriceLevel {
+                price: 99.0,
+                qty: 10.0,
+            }],
+            asks: vec![
+                PriceLevel {
+                    price: 100.0,
+                    qty: 1.0,
+                },
+                PriceLevel {
+                    price: 110.0,
+                    qty: 10.0,
+                },
+            ],
+            updated_at: ts,
+            sequence: None,
+        };
+        let sell = OrderBook {
+            exchange: Exchange::GmoCoin,
+            pair: Pair::EthJpy,
+            bids: vec![
+                PriceLevel {
+                    price: 105.0,
+                    qty: 1.0,
+                },
+                PriceLevel {
+                    price: 104.0,
+                    qty: 10.0,
+                },
+            ],
+            asks: vec![PriceLevel {
+                price: 106.0,
+                qty: 10.0,
+            }],
+            updated_at: ts,
+            sequence: None,
+        };
+        // First slice: buy 100 / sell 105 is profitable. Next slice: buy 110 / sell 104 is not.
+        let walk = walk_optimal_clip(&buy, &sell, 10_000.0, 0.0, 0.0, 0.0).unwrap();
+        assert!((walk.qty - 1.0).abs() < 1e-9);
+        assert!((walk.buy_notional - 100.0).abs() < 1e-9);
+        assert!(walk.sell_notional > walk.buy_notional);
     }
 }

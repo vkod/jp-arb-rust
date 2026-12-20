@@ -99,6 +99,11 @@ fn sample_opp() -> SpreadOpportunity {
         net_jpy: 125.0,
         fee_mode: FeeMode::TakerTaker,
         depth_ok: true,
+        effective_trade_size_jpy: 50_000.0,
+        dynamically_sized: false,
+        rebalance_bonus_bps: 0.0,
+        book_age_buffer_bps: 0.0,
+        effective_min_net_bps: 0.0,
     }
 }
 
@@ -367,4 +372,135 @@ async fn live_orders_endpoint_and_state_omit_secrets() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+fn thin_book(
+    exchange: Exchange,
+    pair: Pair,
+    bid: f64,
+    ask: f64,
+    qty: f64,
+) -> jp_arb_rust::types::OrderBook {
+    jp_arb_rust::types::OrderBook {
+        exchange,
+        pair,
+        bids: vec![jp_arb_rust::types::PriceLevel { price: bid, qty }],
+        asks: vec![jp_arb_rust::types::PriceLevel { price: ask, qty }],
+        updated_at: chrono::Utc::now(),
+        sequence: None,
+    }
+}
+
+#[tokio::test]
+async fn hard_leg_zero_fill_skips_second_leg_without_halt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hard-zero.sqlite");
+    let (gmo, bitbank, venues, creds) = two_mocks();
+    gmo.set_behavior(MockPlaceBehavior::ZeroFill);
+    let state = AppState::with_live(test_config(&db, true), creds, venues).unwrap();
+    inject_fresh(&state);
+    state.live().arm(ARM_CONFIRM_TOKEN).unwrap();
+
+    let mut books = HashMap::new();
+    books.insert(
+        (Exchange::GmoCoin, Pair::EthJpy),
+        Arc::new(thin_book(
+            Exchange::GmoCoin,
+            Pair::EthJpy,
+            249_900.0,
+            250_000.0,
+            0.01,
+        )),
+    );
+    books.insert(
+        (Exchange::Bitbank, Pair::EthJpy),
+        Arc::new(thin_book(
+            Exchange::Bitbank,
+            Pair::EthJpy,
+            251_000.0,
+            251_100.0,
+            5.0,
+        )),
+    );
+    let ctx = jp_arb_rust::live::LiveExecContext {
+        books,
+        latency_ms: HashMap::from([(Exchange::GmoCoin, 40), (Exchange::Bitbank, 5)]),
+    };
+    let settings = RuntimeSettings {
+        hard_leg_first: true,
+        cooldown_ms: 0,
+        ..RuntimeSettings::default()
+    };
+    let exec = state
+        .live()
+        .try_execute_with(&sample_opp(), &settings, Some(&ctx))
+        .await
+        .unwrap()
+        .expect("execution");
+    assert_eq!(exec.outcome, LiveOutcome::SkippedNoFill);
+    assert!(state.live().is_armed());
+    assert!(state.live().dashboard().unhedged_alert.is_none());
+    assert!(
+        bitbank.placed().is_empty(),
+        "leg 2 must not fire after a zero fill"
+    );
+    assert_eq!(gmo.placed().len(), 1);
+}
+
+#[tokio::test]
+async fn hard_leg_partial_fill_hedges_exact_qty() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hard-partial.sqlite");
+    let (gmo, bitbank, venues, creds) = two_mocks();
+    gmo.set_behavior(MockPlaceBehavior::Partial {
+        qty: 0.07,
+        price: 250_000.0,
+    });
+    let state = AppState::with_live(test_config(&db, true), creds, venues).unwrap();
+    inject_fresh(&state);
+    state.live().arm(ARM_CONFIRM_TOKEN).unwrap();
+
+    let mut books = HashMap::new();
+    books.insert(
+        (Exchange::GmoCoin, Pair::EthJpy),
+        Arc::new(thin_book(
+            Exchange::GmoCoin,
+            Pair::EthJpy,
+            249_900.0,
+            250_000.0,
+            0.01,
+        )),
+    );
+    books.insert(
+        (Exchange::Bitbank, Pair::EthJpy),
+        Arc::new(thin_book(
+            Exchange::Bitbank,
+            Pair::EthJpy,
+            251_000.0,
+            251_100.0,
+            5.0,
+        )),
+    );
+    let ctx = jp_arb_rust::live::LiveExecContext {
+        books,
+        latency_ms: HashMap::from([(Exchange::GmoCoin, 40), (Exchange::Bitbank, 5)]),
+    };
+    let settings = RuntimeSettings {
+        hard_leg_first: true,
+        cooldown_ms: 0,
+        ..RuntimeSettings::default()
+    };
+    let exec = state
+        .live()
+        .try_execute_with(&sample_opp(), &settings, Some(&ctx))
+        .await
+        .unwrap()
+        .expect("execution");
+    assert_eq!(exec.outcome, LiveOutcome::Filled);
+    assert!((exec.buy_filled_qty - 0.07).abs() < 1e-12);
+    assert!((exec.sell_filled_qty - 0.07).abs() < 1e-12);
+    let sell = bitbank.placed();
+    assert_eq!(sell.len(), 1);
+    assert!((sell[0].qty - 0.07).abs() < 1e-12);
+    assert!(state.live().is_armed());
 }

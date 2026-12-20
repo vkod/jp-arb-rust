@@ -25,6 +25,8 @@ pub struct Config {
     pub bind: String,
 
     /// Target notional in JPY used to walk both books (VWAP, not top-of-book).
+    /// Runtime validation accepts clips from ¥100 so small paper tests work;
+    /// live venues still enforce their own per-pair minimum order sizes.
     #[arg(long, default_value_t = 50_000.0)]
     pub trade_size_jpy: f64,
 
@@ -42,10 +44,12 @@ pub struct Config {
 
     /// Starting JPY cash **per exchange**. Each venue is also given coin inventory
     /// marked at roughly the same JPY value, so four venues start near ¥4,000,000.
+    /// Values such as ¥100 or ¥1,000 are accepted for small paper tests.
     #[arg(long, default_value_t = 500_000.0)]
     pub start_jpy_per_exchange: f64,
 
     /// Starting coin inventory value in JPY **per exchange**.
+    /// Values such as ¥100 or ¥1,000 are accepted for small paper tests.
     #[arg(long, default_value_t = 500_000.0)]
     pub start_coin_jpy_per_exchange: f64,
 
@@ -130,7 +134,13 @@ pub fn fee_schedule(exchange: Exchange, pair: Pair, binance_bnb_discount: bool) 
                 maker: -0.0001,
                 taker: 0.0005,
             },
-            Pair::SolJpy | Pair::DogeJpy => FeeSchedule {
+            Pair::SolJpy
+            | Pair::DogeJpy
+            | Pair::AdaJpy
+            | Pair::LinkJpy
+            | Pair::AvaxJpy
+            | Pair::LtcJpy
+            | Pair::SuiJpy => FeeSchedule {
                 maker: -0.0003,
                 taker: 0.0009,
             },
@@ -140,7 +150,15 @@ pub fn fee_schedule(exchange: Exchange, pair: Pair, binance_bnb_discount: bool) 
                 maker: 0.0,
                 taker: 0.001,
             },
-            Pair::EthJpy | Pair::XrpJpy | Pair::SolJpy | Pair::DogeJpy => FeeSchedule {
+            Pair::EthJpy
+            | Pair::XrpJpy
+            | Pair::SolJpy
+            | Pair::DogeJpy
+            | Pair::AdaJpy
+            | Pair::LinkJpy
+            | Pair::AvaxJpy
+            | Pair::LtcJpy
+            | Pair::SuiJpy => FeeSchedule {
                 maker: -0.0002,
                 taker: 0.0012,
             },

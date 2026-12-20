@@ -64,7 +64,7 @@ async fn run_bitbank(sink: BookSink) -> Result<()> {
         }
     }
 
-    for pair in Pair::ALL {
+    for pair in Exchange::Bitbank.supported_pairs() {
         let room = format!("depth_whole_{}", pair.snake_symbol());
         let frame = format!(r#"42["join-room","{room}"]"#);
         ws.send(Message::Text(frame)).await?;
@@ -144,7 +144,7 @@ fn apply_depth(pair: Pair, data: &Value, sink: &BookSink) {
 
 async fn bootstrap_rest(sink: &BookSink) {
     let client = http_client();
-    for pair in Pair::ALL {
+    for pair in Exchange::Bitbank.supported_pairs() {
         let url = format!("https://public.bitbank.cc/{}/depth", pair.snake_symbol());
         match client.get(&url).send().await {
             Ok(resp) => match resp.error_for_status() {

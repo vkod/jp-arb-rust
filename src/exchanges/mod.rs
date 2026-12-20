@@ -19,7 +19,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,9 +34,10 @@ pub struct BookSink {
 }
 
 struct BookSinkInner {
-    books: RwLock<HashMap<(Exchange, Pair), OrderBookEngine>>,
+    books: RwLock<HashMap<(Exchange, Pair), Arc<OrderBook>>>,
     health: RwLock<HashMap<Exchange, FeedHealth>>,
     ticks: AtomicU64,
+    dirty: RwLock<HashSet<Pair>>,
     notify: watch::Sender<u64>,
 }
 
@@ -63,6 +64,7 @@ impl BookSink {
                 books: RwLock::new(HashMap::new()),
                 health: RwLock::new(health),
                 ticks: AtomicU64::new(0),
+                dirty: RwLock::new(HashSet::new()),
                 notify,
             }),
         }
@@ -81,6 +83,7 @@ impl BookSink {
     /// Publish a normalized book and bump health counters.
     pub fn publish_book(&self, book: OrderBook) {
         let exchange = book.exchange;
+        let pair = book.pair;
         let now = Utc::now();
         let latency_ms = now
             .signed_duration_since(book.updated_at)
@@ -88,11 +91,9 @@ impl BookSink {
             .max(0) as u64;
         {
             let mut books = self.inner.books.write();
-            books.insert(
-                (book.exchange, book.pair),
-                OrderBookEngine::from_snapshot(&book),
-            );
+            books.insert((exchange, pair), Arc::new(book));
         }
+        self.inner.dirty.write().insert(pair);
         {
             let mut health = self.inner.health.write();
             if let Some(h) = health.get_mut(&exchange) {
@@ -127,14 +128,30 @@ impl BookSink {
         }
     }
 
-    /// Clone the current books as immutable snapshots.
-    pub fn snapshot_books(&self) -> HashMap<(Exchange, Pair), OrderBook> {
+    /// Cheap pointer-clone of the current books.
+    pub fn snapshot_books(&self) -> HashMap<(Exchange, Pair), Arc<OrderBook>> {
+        self.inner.books.read().clone()
+    }
+
+    /// Drain pairs dirtied since the last take.
+    pub fn take_dirty_pairs(&self) -> HashSet<Pair> {
+        let mut dirty = self.inner.dirty.write();
+        std::mem::take(&mut *dirty)
+    }
+
+    /// Mark every pair dirty (full-sweep fallback).
+    pub fn mark_all_dirty(&self) {
+        let mut dirty = self.inner.dirty.write();
+        dirty.extend(Pair::ALL);
+    }
+
+    /// Dirty-pair bitmask (`Pair::bit`).
+    pub fn dirty_mask(&self) -> u16 {
         self.inner
-            .books
+            .dirty
             .read()
             .iter()
-            .map(|(k, v)| (*k, v.snapshot()))
-            .collect()
+            .fold(0u16, |acc, pair| acc | pair.bit())
     }
 
     /// Clone feed health rows in dashboard order.
@@ -155,15 +172,15 @@ impl BookSink {
     pub fn refresh_latency(&self, now: DateTime<Utc>) {
         let books = self.inner.books.read();
         let mut newest: HashMap<Exchange, DateTime<Utc>> = HashMap::new();
-        for ((ex, _), engine) in books.iter() {
+        for ((ex, _), book) in books.iter() {
             newest
                 .entry(*ex)
                 .and_modify(|t| {
-                    if engine.updated_at() > *t {
-                        *t = engine.updated_at();
+                    if book.updated_at > *t {
+                        *t = book.updated_at;
                     }
                 })
-                .or_insert(engine.updated_at());
+                .or_insert(book.updated_at);
         }
         drop(books);
         let mut health = self.inner.health.write();
@@ -282,6 +299,51 @@ pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .user_agent("jp-arb-rust/0.1 (paper scanner)")
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
         .build()
         .expect("reqwest client")
+}
+
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+    use crate::types::PriceLevel;
+
+    fn book(exchange: Exchange, pair: Pair) -> OrderBook {
+        OrderBook {
+            exchange,
+            pair,
+            bids: vec![PriceLevel {
+                price: 100.0,
+                qty: 1.0,
+            }],
+            asks: vec![PriceLevel {
+                price: 101.0,
+                qty: 1.0,
+            }],
+            updated_at: Utc::now(),
+            sequence: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_is_pointer_clone_and_marks_dirty_pairs() {
+        let sink = BookSink::new();
+        sink.publish_book(book(Exchange::GmoCoin, Pair::AdaJpy));
+        sink.publish_book(book(Exchange::Bitbank, Pair::SuiJpy));
+        let first = sink.snapshot_books();
+        let second = sink.snapshot_books();
+        let a = first.get(&(Exchange::GmoCoin, Pair::AdaJpy)).unwrap();
+        let b = second.get(&(Exchange::GmoCoin, Pair::AdaJpy)).unwrap();
+        assert!(Arc::ptr_eq(a, b));
+        let dirty = sink.take_dirty_pairs();
+        assert!(dirty.contains(&Pair::AdaJpy));
+        assert!(dirty.contains(&Pair::SuiJpy));
+        assert!(sink.take_dirty_pairs().is_empty());
+        sink.publish_book(book(Exchange::Coincheck, Pair::AvaxJpy));
+        assert_eq!(sink.dirty_mask() & Pair::AvaxJpy.bit(), Pair::AvaxJpy.bit());
+    }
 }

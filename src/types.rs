@@ -32,6 +32,28 @@ impl Exchange {
         Exchange::Coincheck,
     ];
 
+    /// `true` when this venue lists `pair` as a JPY spot market.
+    ///
+    /// Verified 2026-12-20 against public exchange info:
+    /// Binance `AVAXJPY` is invalid, GMO `AVAX_JPY` is 404, and Coincheck
+    /// returns HTTP 400 for `ada_jpy` / `link_jpy` / `ltc_jpy`.
+    pub fn supports_pair(self, pair: Pair) -> bool {
+        match (self, pair) {
+            (_, Pair::BtcJpy | Pair::EthJpy | Pair::XrpJpy | Pair::SolJpy | Pair::DogeJpy) => true,
+            (Exchange::BinanceJapan, Pair::AvaxJpy) => false,
+            (Exchange::GmoCoin, Pair::AvaxJpy) => false,
+            (Exchange::Coincheck, Pair::AdaJpy | Pair::LinkJpy | Pair::LtcJpy) => false,
+            _ => true,
+        }
+    }
+
+    /// Pairs this venue actually lists, in dashboard order.
+    pub fn supported_pairs(self) -> impl Iterator<Item = Pair> {
+        Pair::ALL
+            .into_iter()
+            .filter(move |pair| self.supports_pair(*pair))
+    }
+
     /// Human-readable name used by the Command Deck.
     pub fn display_name(self) -> &'static str {
         match self {
@@ -91,16 +113,36 @@ pub enum Pair {
     /// Dogecoin vs Japanese yen.
     #[serde(rename = "DOGE/JPY")]
     DogeJpy,
+    /// Cardano vs Japanese yen.
+    #[serde(rename = "ADA/JPY")]
+    AdaJpy,
+    /// Chainlink vs Japanese yen.
+    #[serde(rename = "LINK/JPY")]
+    LinkJpy,
+    /// Avalanche vs Japanese yen.
+    #[serde(rename = "AVAX/JPY")]
+    AvaxJpy,
+    /// Litecoin vs Japanese yen.
+    #[serde(rename = "LTC/JPY")]
+    LtcJpy,
+    /// Sui vs Japanese yen.
+    #[serde(rename = "SUI/JPY")]
+    SuiJpy,
 }
 
 impl Pair {
     /// Every pair, in dashboard tab order.
-    pub const ALL: [Pair; 5] = [
+    pub const ALL: [Pair; 10] = [
         Pair::BtcJpy,
         Pair::EthJpy,
         Pair::XrpJpy,
         Pair::SolJpy,
         Pair::DogeJpy,
+        Pair::AdaJpy,
+        Pair::LinkJpy,
+        Pair::AvaxJpy,
+        Pair::LtcJpy,
+        Pair::SuiJpy,
     ];
 
     /// Canonical `BASE/QUOTE` label.
@@ -111,6 +153,11 @@ impl Pair {
             Pair::XrpJpy => "XRP/JPY",
             Pair::SolJpy => "SOL/JPY",
             Pair::DogeJpy => "DOGE/JPY",
+            Pair::AdaJpy => "ADA/JPY",
+            Pair::LinkJpy => "LINK/JPY",
+            Pair::AvaxJpy => "AVAX/JPY",
+            Pair::LtcJpy => "LTC/JPY",
+            Pair::SuiJpy => "SUI/JPY",
         }
     }
 
@@ -122,6 +169,11 @@ impl Pair {
             Pair::XrpJpy => "XRP",
             Pair::SolJpy => "SOL",
             Pair::DogeJpy => "DOGE",
+            Pair::AdaJpy => "ADA",
+            Pair::LinkJpy => "LINK",
+            Pair::AvaxJpy => "AVAX",
+            Pair::LtcJpy => "LTC",
+            Pair::SuiJpy => "SUI",
         }
     }
 
@@ -133,6 +185,11 @@ impl Pair {
             Pair::XrpJpy => "XRPJPY",
             Pair::SolJpy => "SOLJPY",
             Pair::DogeJpy => "DOGEJPY",
+            Pair::AdaJpy => "ADAJPY",
+            Pair::LinkJpy => "LINKJPY",
+            Pair::AvaxJpy => "AVAXJPY",
+            Pair::LtcJpy => "LTCJPY",
+            Pair::SuiJpy => "SUIJPY",
         }
     }
 
@@ -144,6 +201,11 @@ impl Pair {
             Pair::XrpJpy => "XRP_JPY",
             Pair::SolJpy => "SOL_JPY",
             Pair::DogeJpy => "DOGE_JPY",
+            Pair::AdaJpy => "ADA_JPY",
+            Pair::LinkJpy => "LINK_JPY",
+            Pair::AvaxJpy => "AVAX_JPY",
+            Pair::LtcJpy => "LTC_JPY",
+            Pair::SuiJpy => "SUI_JPY",
         }
     }
 
@@ -155,6 +217,11 @@ impl Pair {
             Pair::XrpJpy => "xrp_jpy",
             Pair::SolJpy => "sol_jpy",
             Pair::DogeJpy => "doge_jpy",
+            Pair::AdaJpy => "ada_jpy",
+            Pair::LinkJpy => "link_jpy",
+            Pair::AvaxJpy => "avax_jpy",
+            Pair::LtcJpy => "ltc_jpy",
+            Pair::SuiJpy => "sui_jpy",
         }
     }
 
@@ -166,7 +233,34 @@ impl Pair {
             "XRP/JPY" | "XRP" | "xrp_jpy" | "XRPJPY" | "XRP_JPY" => Some(Pair::XrpJpy),
             "SOL/JPY" | "SOL" | "sol_jpy" | "SOLJPY" | "SOL_JPY" => Some(Pair::SolJpy),
             "DOGE/JPY" | "DOGE" | "doge_jpy" | "DOGEJPY" | "DOGE_JPY" => Some(Pair::DogeJpy),
+            "ADA/JPY" | "ADA" | "ada_jpy" | "ADAJPY" | "ADA_JPY" => Some(Pair::AdaJpy),
+            "LINK/JPY" | "LINK" | "link_jpy" | "LINKJPY" | "LINK_JPY" => Some(Pair::LinkJpy),
+            "AVAX/JPY" | "AVAX" | "avax_jpy" | "AVAXJPY" | "AVAX_JPY" => Some(Pair::AvaxJpy),
+            "LTC/JPY" | "LTC" | "ltc_jpy" | "LTCJPY" | "LTC_JPY" => Some(Pair::LtcJpy),
+            "SUI/JPY" | "SUI" | "sui_jpy" | "SUIJPY" | "SUI_JPY" => Some(Pair::SuiJpy),
             _ => None,
+        }
+    }
+
+    /// Venues that list this JPY spot pair.
+    pub fn supported_exchanges(self) -> Vec<Exchange> {
+        Exchange::ALL
+            .into_iter()
+            .filter(|ex| ex.supports_pair(self))
+            .collect()
+    }
+
+    /// Dirty-pair bit used by the incremental scanner (`1 << index`).
+    pub fn bit(self) -> u16 {
+        1 << (self as u16)
+    }
+
+    /// Display decimals for JPY prices.
+    pub fn price_decimals(self) -> usize {
+        match self {
+            Pair::XrpJpy | Pair::DogeJpy | Pair::AdaJpy | Pair::SuiJpy | Pair::AvaxJpy => 3,
+            Pair::LinkJpy | Pair::LtcJpy => 1,
+            Pair::BtcJpy | Pair::EthJpy | Pair::SolJpy => 0,
         }
     }
 }
@@ -309,8 +403,23 @@ pub struct SpreadOpportunity {
     pub buy_exchange: Exchange,
     /// Venue where the paper trader would sell (hit bids / post ask).
     pub sell_exchange: Exchange,
-    /// Target JPY size used to walk both books.
+    /// Target JPY size used to walk both books (the clip actually quoted).
     pub trade_size_jpy: f64,
+    /// Clip size actually used after optional dynamic sizing.
+    #[serde(default)]
+    pub effective_trade_size_jpy: f64,
+    /// `true` when the scanner chose a smaller optimal clip than the configured ceiling.
+    #[serde(default)]
+    pub dynamically_sized: bool,
+    /// Hurdle relaxation in bps from inventory-skewed rebalancing (can be slightly negative).
+    #[serde(default)]
+    pub rebalance_bonus_bps: f64,
+    /// Extra hurdle in bps from aging books.
+    #[serde(default)]
+    pub book_age_buffer_bps: f64,
+    /// Effective `min_net_bps` after book-age buffer and rebalance bonus.
+    #[serde(default)]
+    pub effective_min_net_bps: f64,
     /// Base quantity implied by the buy-side VWAP.
     pub qty: f64,
     /// Depth-aware buy VWAP.
@@ -342,6 +451,39 @@ impl SpreadOpportunity {
             self.fee_mode.as_str()
         )
     }
+
+    /// Clip actually quoted, falling back to `trade_size_jpy` for older rows.
+    pub fn clip_jpy(&self) -> f64 {
+        if self.effective_trade_size_jpy > 0.0 {
+            self.effective_trade_size_jpy
+        } else {
+            self.trade_size_jpy
+        }
+    }
+
+    /// Effective hurdle in percent, falling back to `fallback_bps` when unset.
+    pub fn effective_min_net_pct(&self, fallback_bps: f64) -> f64 {
+        let bps = if self.effective_min_net_bps != 0.0
+            || self.book_age_buffer_bps != 0.0
+            || self.rebalance_bonus_bps != 0.0
+        {
+            self.effective_min_net_bps
+        } else {
+            fallback_bps
+        };
+        bps / 100.0
+    }
+}
+
+/// Visible inventory used by the rebalance-skew calculator.
+#[derive(Debug, Clone, Default)]
+pub struct InventoryView {
+    /// Free JPY cash per venue.
+    pub jpy: std::collections::HashMap<Exchange, f64>,
+    /// Coin quantity keyed by venue × pair.
+    pub coins: std::collections::HashMap<(Exchange, Pair), f64>,
+    /// Mark prices used to value coin inventory.
+    pub marks: std::collections::HashMap<Pair, f64>,
 }
 
 /// A completed (or skipped) paper round-trip.
@@ -542,4 +684,68 @@ pub struct BookQuote {
     pub pair: Pair,
     /// Venue quote.
     pub top: TopOfBook,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_all_has_ten_jpy_markets() {
+        assert_eq!(Pair::ALL.len(), 10);
+        assert_eq!(Pair::parse_label("ADAJPY"), Some(Pair::AdaJpy));
+        assert_eq!(Pair::parse_label("link_jpy"), Some(Pair::LinkJpy));
+        assert_eq!(Pair::parse_label("AVAX_JPY"), Some(Pair::AvaxJpy));
+        assert_eq!(Pair::LtcJpy.binance_symbol(), "LTCJPY");
+        assert_eq!(Pair::SuiJpy.gmo_symbol(), "SUI_JPY");
+        assert_eq!(Pair::AdaJpy.snake_symbol(), "ada_jpy");
+    }
+
+    #[test]
+    fn supports_pair_matches_live_venue_listings() {
+        for pair in [
+            Pair::BtcJpy,
+            Pair::EthJpy,
+            Pair::XrpJpy,
+            Pair::SolJpy,
+            Pair::DogeJpy,
+        ] {
+            for ex in Exchange::ALL {
+                assert!(ex.supports_pair(pair), "{ex} should list {pair}");
+            }
+        }
+
+        assert!(Exchange::BinanceJapan.supports_pair(Pair::AdaJpy));
+        assert!(Exchange::GmoCoin.supports_pair(Pair::AdaJpy));
+        assert!(Exchange::Bitbank.supports_pair(Pair::AdaJpy));
+        assert!(!Exchange::Coincheck.supports_pair(Pair::AdaJpy));
+
+        assert!(Exchange::BinanceJapan.supports_pair(Pair::LinkJpy));
+        assert!(Exchange::GmoCoin.supports_pair(Pair::LinkJpy));
+        assert!(Exchange::Bitbank.supports_pair(Pair::LinkJpy));
+        assert!(!Exchange::Coincheck.supports_pair(Pair::LinkJpy));
+
+        assert!(!Exchange::BinanceJapan.supports_pair(Pair::AvaxJpy));
+        assert!(!Exchange::GmoCoin.supports_pair(Pair::AvaxJpy));
+        assert!(Exchange::Bitbank.supports_pair(Pair::AvaxJpy));
+        assert!(Exchange::Coincheck.supports_pair(Pair::AvaxJpy));
+
+        assert!(Exchange::BinanceJapan.supports_pair(Pair::LtcJpy));
+        assert!(Exchange::GmoCoin.supports_pair(Pair::LtcJpy));
+        assert!(Exchange::Bitbank.supports_pair(Pair::LtcJpy));
+        assert!(!Exchange::Coincheck.supports_pair(Pair::LtcJpy));
+
+        for ex in Exchange::ALL {
+            assert!(ex.supports_pair(Pair::SuiJpy), "{ex} should list SUI/JPY");
+        }
+
+        assert_eq!(
+            Pair::AvaxJpy.supported_exchanges(),
+            vec![Exchange::Bitbank, Exchange::Coincheck]
+        );
+        assert!(!Exchange::Coincheck
+            .supported_pairs()
+            .any(|p| p == Pair::AdaJpy));
+        assert_eq!(Exchange::Bitbank.supported_pairs().count(), 10);
+    }
 }
