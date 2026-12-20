@@ -1,4 +1,4 @@
-//! Tokio orchestration: feeds → scanner → paper trader → optional live executor → SQLite → broadcast.
+//! Tokio orchestration: feeds → scanner → paper trader → SQLite → broadcast.
 //!
 //! Concurrency sketch:
 //!
@@ -23,8 +23,10 @@ use crate::exchanges::gmo::GmoFeed;
 use crate::exchanges::{run_with_reconnect, BookSink, ExchangeFeed};
 use crate::execution::ExecutionVenue;
 use crate::live::{LiveController, LiveExecution};
-use crate::paper::{fallback_marks, marks_from_books, PaperEngine};
-use crate::settings::{RuntimeSettings, SettingsPatch};
+use crate::paper::{
+    daily_max_loss_reason, fallback_marks, manual_pause_reason, marks_from_books, PaperEngine,
+};
+use crate::settings::{resolve_startup_settings, CliOverrides, RuntimeSettings, SettingsErrors};
 use crate::storage::Store;
 use crate::types::{
     BookQuote, DashboardState, EngineHealth, Exchange, FeeMode, LogEntry, Pair, PaperTrade,
@@ -51,7 +53,8 @@ struct AppStateInner {
     sink: BookSink,
     paper: Mutex<PaperEngine>,
     store: Store,
-    fee_mode: RwLock<FeeMode>,
+    settings: RwLock<RuntimeSettings>,
+    pause_reason: RwLock<Option<String>>,
     opportunities: RwLock<Vec<SpreadOpportunity>>,
     trades: RwLock<Vec<PaperTrade>>,
     log: RwLock<VecDeque<LogEntry>>,
@@ -65,17 +68,21 @@ struct AppStateInner {
     last_persist: RwLock<HashMap<String, Instant>>,
     last_snapshot: RwLock<Instant>,
     scans: AtomicU64,
-    settings: RwLock<RuntimeSettings>,
     live: LiveController,
 }
 
 impl AppState {
     /// Construct state, open SQLite, and seed paper inventory with fallback marks.
-    /// Live trading always boots **DISARMED**.
     pub fn new(config: Config) -> Result<Self> {
+        Self::from_cli(config, CliOverrides::default())
+    }
+
+    /// Construct state, applying SQLite persistence and explicit CLI overrides.
+    /// Live trading always boots **DISARMED**.
+    pub fn from_cli(config: Config, overrides: CliOverrides) -> Result<Self> {
         let store = Store::open(&config.db_path)?;
         let live = LiveController::from_env(config.live, store.clone());
-        Self::from_parts(config, store, live)
+        Self::from_parts(config, overrides, store, live)
     }
 
     /// Test constructor with injected credentials / venues. Still boots disarmed.
@@ -86,42 +93,49 @@ impl AppState {
     ) -> Result<Self> {
         let store = Store::open(&config.db_path)?;
         let live = LiveController::new(config.live, credentials, venues, store.clone());
-        Self::from_parts(config, store, live)
+        Self::from_parts(config, CliOverrides::default(), store, live)
     }
 
-    fn from_parts(config: Config, store: Store, live: LiveController) -> Result<Self> {
-        let mut paper = PaperEngine::new(&config);
+    fn from_parts(
+        config: Config,
+        overrides: CliOverrides,
+        store: Store,
+        live: LiveController,
+    ) -> Result<Self> {
+        let persisted = store.load_runtime_settings()?;
+        let persisted_settings = persisted.as_ref().and_then(|row| {
+            if row.settings.validate().is_ok() {
+                Some(row.settings.clone())
+            } else {
+                warn!("ignoring invalid persisted runtime settings");
+                None
+            }
+        });
+        let mut settings = resolve_startup_settings(&config, persisted_settings, &overrides);
+        if settings.validate().is_err() {
+            warn!("resolved runtime settings failed validation; falling back to defaults");
+            settings = RuntimeSettings::from_config(&config);
+            settings.apply_cli_overrides(&config, &overrides);
+        }
+        let mut pause_reason = persisted.and_then(|row| row.pause_reason);
+        if !settings.paper_paused {
+            pause_reason = None;
+        } else if pause_reason.is_none() {
+            pause_reason = Some(manual_pause_reason());
+        }
+        store.save_runtime_settings(&settings, pause_reason.as_deref())?;
+
+        let mut paper = PaperEngine::new(&settings);
         paper.seed_inventory(&fallback_marks());
         let (tx, _) = broadcast::channel(32);
-        let mut settings = store.load_settings()?.unwrap_or_else(|| {
-            RuntimeSettings::from_cli(
-                config.trade_size_jpy,
-                config.min_net_bps,
-                config.cooldown_ms,
-                config.fee_mode(),
-            )
-        });
-        if settings.validate().is_err() {
-            settings = RuntimeSettings::from_cli(
-                config.trade_size_jpy,
-                config.min_net_bps,
-                config.cooldown_ms,
-                config.fee_mode(),
-            );
-        }
-        let fee_mode = settings.fee_mode();
-        let mut config = config;
-        config.trade_size_jpy = settings.trade_size_jpy;
-        config.min_net_bps = settings.min_net_bps;
-        config.cooldown_ms = settings.cooldown_ms;
-        config.fee_mode = settings.fee_mode.clone();
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 config: RwLock::new(config),
                 sink: BookSink::new(),
                 paper: Mutex::new(paper),
                 store,
-                fee_mode: RwLock::new(fee_mode),
+                settings: RwLock::new(settings),
+                pause_reason: RwLock::new(pause_reason),
                 opportunities: RwLock::new(Vec::new()),
                 trades: RwLock::new(Vec::new()),
                 log: RwLock::new(VecDeque::new()),
@@ -135,7 +149,6 @@ impl AppState {
                 last_persist: RwLock::new(HashMap::new()),
                 last_snapshot: RwLock::new(Instant::now() - Duration::from_secs(60)),
                 scans: AtomicU64::new(0),
-                settings: RwLock::new(settings),
                 live,
             }),
         })
@@ -179,33 +192,108 @@ impl AppState {
         self.dashboard_state().await.health
     }
 
-    /// Toggle fee mode from the dashboard.
-    pub fn set_fee_mode(&self, mode: FeeMode) {
-        *self.inner.fee_mode.write() = mode;
-        self.inner.settings.write().fee_mode = mode.as_str().into();
-        let _ = self.inner.store.save_settings(&self.settings());
-    }
-
-    /// Current runtime settings.
+    /// Live runtime settings.
     pub fn settings(&self) -> RuntimeSettings {
         self.inner.settings.read().clone()
     }
 
-    /// Apply a settings patch, persist, and sync CLI-facing config.
-    pub fn update_settings(&self, patch: &SettingsPatch) -> Result<RuntimeSettings> {
-        let next = self.settings().apply_patch(patch)?;
-        *self.inner.settings.write() = next.clone();
-        {
-            let mut cfg = self.inner.config.write();
-            cfg.trade_size_jpy = next.trade_size_jpy;
-            cfg.min_net_bps = next.min_net_bps;
-            cfg.cooldown_ms = next.cooldown_ms;
-            cfg.fee_mode = next.fee_mode.clone();
+    /// Why paper trading is paused, if it is.
+    pub fn pause_reason(&self) -> Option<String> {
+        self.inner.pause_reason.read().clone()
+    }
+
+    /// Toggle fee mode from the dashboard and persist it.
+    pub fn set_fee_mode(&self, mode: FeeMode) -> Result<()> {
+        let mut settings = self.settings();
+        settings.fee_mode = mode;
+        self.commit_settings(settings, self.pause_reason())?;
+        Ok(())
+    }
+
+    /// Active fee mode.
+    pub fn fee_mode(&self) -> FeeMode {
+        self.inner.settings.read().fee_mode
+    }
+
+    /// Validate, persist, and hot-reload runtime settings.
+    pub fn apply_settings(
+        &self,
+        settings: RuntimeSettings,
+    ) -> Result<RuntimeSettings, ApplySettingsError> {
+        settings.validate().map_err(ApplySettingsError::Invalid)?;
+        let previous = self.settings();
+        let mut reason = self.pause_reason();
+        if settings.paper_paused && !previous.paper_paused {
+            reason = Some(manual_pause_reason());
+        } else if !settings.paper_paused {
+            reason = None;
+        } else if reason.is_none() {
+            reason = Some(manual_pause_reason());
         }
-        *self.inner.fee_mode.write() = next.fee_mode();
-        self.inner.store.save_settings(&next)?;
-        self.inner.live.check_daily_loss(&next);
-        Ok(next)
+        self.commit_settings(settings.clone(), reason)
+            .map_err(|err| ApplySettingsError::Persist(err.to_string()))?;
+        self.inner.live.check_daily_loss(&settings);
+        Ok(settings)
+    }
+
+    /// Restore factory defaults, persist, and broadcast.
+    pub fn reset_settings(&self) -> Result<RuntimeSettings> {
+        let settings = RuntimeSettings::default();
+        self.commit_settings(settings.clone(), None)?;
+        Ok(settings)
+    }
+
+    /// Pause or resume paper trading from the kill switch.
+    pub fn set_paper_paused(&self, paused: bool) -> Result<RuntimeSettings> {
+        let mut settings = self.settings();
+        settings.paper_paused = paused;
+        let reason = if paused {
+            Some(self.pause_reason().unwrap_or_else(manual_pause_reason))
+        } else {
+            None
+        };
+        self.commit_settings(settings.clone(), reason)?;
+        Ok(settings)
+    }
+
+    fn commit_settings(
+        &self,
+        settings: RuntimeSettings,
+        pause_reason: Option<String>,
+    ) -> Result<()> {
+        self.inner
+            .store
+            .save_runtime_settings(&settings, pause_reason.as_deref())?;
+        *self.inner.settings.write() = settings;
+        *self.inner.pause_reason.write() = pause_reason;
+        Ok(())
+    }
+
+    /// Reset paper balances and in-memory trade log using live start-capital settings.
+    pub async fn reset_paper(&self) {
+        let settings = self.settings();
+        let books = self.inner.sink.snapshot_books();
+        let marks = marks_from_books(&books);
+        let mut paper = self.inner.paper.lock().await;
+        paper.reset(&settings, &marks);
+        drop(paper);
+        self.inner.trades.write().clear();
+        self.inner.log.write().clear();
+        if !settings.paper_paused {
+            let _ = self.commit_settings(settings, None);
+        }
+    }
+
+    /// Rebuild the dashboard snapshot and push it to `/ws` subscribers immediately.
+    pub async fn publish_now(&self) {
+        let snap = self.build_dashboard().await;
+        *self.inner.latest.write() = Some(snap.clone());
+        let _ = self.inner.tx.send(snap);
+    }
+
+    /// SQLite handle (tests / diagnostics).
+    pub fn store(&self) -> Store {
+        self.inner.store.clone()
     }
 
     /// Live controller.
@@ -218,22 +306,6 @@ impl AppState {
         self.inner.live.recent_orders()
     }
 
-    /// Active fee mode.
-    pub fn fee_mode(&self) -> FeeMode {
-        *self.inner.fee_mode.read()
-    }
-
-    /// Reset paper balances and in-memory trade log.
-    pub async fn reset_paper(&self) {
-        let config = self.config();
-        let books = self.inner.sink.snapshot_books();
-        let marks = marks_from_books(&books);
-        let mut paper = self.inner.paper.lock().await;
-        paper.reset(&config, &marks);
-        self.inner.trades.write().clear();
-        self.inner.log.write().clear();
-    }
-
     /// Record that a Tokio task was spawned (health strip).
     pub fn note_task(&self) {
         self.inner.spawned_tasks.fetch_add(1, Ordering::Relaxed);
@@ -242,12 +314,13 @@ impl AppState {
     async fn build_dashboard(&self) -> DashboardState {
         let now = Utc::now();
         self.inner.sink.refresh_latency(now);
-        let config = self.config();
+        let settings = self.settings();
         let books = self.inner.sink.snapshot_books();
         let opps = self.inner.opportunities.read().clone();
         let best = best_opportunity(&opps);
-        let paper = self.inner.paper.lock().await;
-        let portfolio = paper.snapshot(config.trade_size_jpy);
+        let mut paper = self.inner.paper.lock().await;
+        let daily_realized_pnl_jpy = paper.daily_realized_pnl_jpy(now);
+        let portfolio = paper.snapshot(settings.trade_size_jpy);
         drop(paper);
 
         let mut quotes = Vec::new();
@@ -262,7 +335,7 @@ impl AppState {
                         book.best_bid(),
                         book.best_ask(),
                         age,
-                        age > config.stale_secs * 1000,
+                        age > settings.stale_secs * 1000,
                     )
                 } else {
                     (None, None, 0, true)
@@ -287,16 +360,18 @@ impl AppState {
             ts: now,
             clock_jst: clock.format("%a %b %d, %Y · %H:%M:%S JST").to_string(),
             health,
-            fee_mode: self.fee_mode(),
-            trade_size_jpy: config.trade_size_jpy,
-            min_net_pct: config.min_net_pct(),
+            fee_mode: settings.fee_mode,
+            trade_size_jpy: settings.trade_size_jpy,
+            min_net_pct: settings.min_net_pct(),
             best,
             opportunities: opps,
             books: quotes,
             portfolio,
             log: self.inner.log.read().iter().cloned().collect(),
             trades: self.inner.trades.read().clone(),
-            settings: self.settings(),
+            settings,
+            pause_reason: self.pause_reason(),
+            daily_realized_pnl_jpy,
             live: self.inner.live.dashboard(),
         }
     }
@@ -397,7 +472,6 @@ impl Engine {
 }
 
 async fn balance_poll_loop(state: AppState) {
-    // Immediate first sync, then every 12 seconds.
     state.live().sync_balances().await;
     let mut interval = tokio::time::interval(Duration::from_secs(12));
     loop {
@@ -432,10 +506,10 @@ async fn scanner_loop(state: AppState) {
     }
 }
 
-async fn scan_once(state: &AppState) -> Result<()> {
+/// Run one scanner + paper-trader cycle. Used by the live loop and tests.
+pub async fn scan_once(state: &AppState) -> Result<()> {
     let started = Instant::now();
     let now = Utc::now();
-    let config = state.config();
     let books = state.sink().snapshot_books();
     if books.is_empty() {
         return Ok(());
@@ -447,9 +521,10 @@ async fn scan_once(state: &AppState) -> Result<()> {
         paper.seed_inventory(&marks_from_books(&books));
     }
 
-    let fee_mode = state.fee_mode();
+    maybe_auto_pause_daily_loss(state, now).await?;
+
     let settings = state.settings();
-    let opps = scan_opportunities(&books, &config, fee_mode, now);
+    let opps = scan_opportunities(&books, &settings, now);
     *state.inner.opportunities.write() = opps.clone();
 
     if let Some(best) = best_live_route(&opps, &settings) {
@@ -484,7 +559,7 @@ async fn scan_once(state: &AppState) -> Result<()> {
     // Paper-trade the best executable route that clears the hurdle.
     if let Some(best) = best_opportunity(&opps) {
         let mut paper = state.inner.paper.lock().await;
-        if let Some(trade) = paper.try_execute(&best, &config, now) {
+        if let Some(trade) = paper.try_execute(&best, &settings, now) {
             info!(
                 pair = %trade.pair,
                 pnl = trade.pnl_jpy,
@@ -507,6 +582,8 @@ async fn scan_once(state: &AppState) -> Result<()> {
                     pnl_jpy: Some(trade.pnl_jpy),
                 },
             );
+            drop(paper);
+            maybe_auto_pause_daily_loss(state, now).await?;
         }
     }
 
@@ -547,6 +624,47 @@ async fn scan_once(state: &AppState) -> Result<()> {
     }
     state.inner.scans.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+async fn maybe_auto_pause_daily_loss(state: &AppState, now: chrono::DateTime<Utc>) -> Result<()> {
+    let settings = state.settings();
+    let Some(cap) = settings.daily_max_loss_jpy else {
+        return Ok(());
+    };
+    let mut paper = state.inner.paper.lock().await;
+    let daily = paper.daily_realized_pnl_jpy(now);
+    let breached = paper.daily_loss_breached(cap, now);
+    drop(paper);
+    if !breached {
+        return Ok(());
+    }
+    if settings.paper_paused
+        && state
+            .pause_reason()
+            .as_deref()
+            .is_some_and(|r| r.starts_with("Daily max loss"))
+    {
+        return Ok(());
+    }
+    let mut paused = settings;
+    paused.paper_paused = true;
+    let reason = daily_max_loss_reason(daily, cap);
+    warn!(
+        daily_pnl = daily,
+        cap, "daily max loss reached; pausing paper trading"
+    );
+    state.commit_settings(paused, Some(reason))?;
+    state.publish_now().await;
+    Ok(())
+}
+
+/// Error returned when applying runtime settings.
+#[derive(Debug)]
+pub enum ApplySettingsError {
+    /// One or more fields failed validation.
+    Invalid(SettingsErrors),
+    /// SQLite persist failed.
+    Persist(String),
 }
 
 fn best_live_route(
@@ -686,4 +804,207 @@ impl Clone for Engine {
 #[allow(dead_code)]
 pub fn started_at(state: &AppState) -> chrono::DateTime<Utc> {
     state.inner.started_utc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::CliOverrides;
+    use crate::types::{OrderBook, PriceLevel};
+
+    fn test_config(db: &std::path::Path) -> Config {
+        Config {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            trade_size_jpy: 50_000.0,
+            min_net_bps: 0.0,
+            demo: true,
+            db_path: db.to_path_buf(),
+            start_jpy_per_exchange: 500_000.0,
+            start_coin_jpy_per_exchange: 500_000.0,
+            binance_bnb_discount: false,
+            fee_mode: "TakerTaker".into(),
+            stale_secs: 10,
+            cooldown_ms: 2_500,
+            live: false,
+        }
+    }
+
+    fn book(exchange: Exchange, pair: Pair, bid: f64, ask: f64) -> OrderBook {
+        OrderBook {
+            exchange,
+            pair,
+            bids: vec![PriceLevel {
+                price: bid,
+                qty: 50.0,
+            }],
+            asks: vec![PriceLevel {
+                price: ask,
+                qty: 50.0,
+            }],
+            updated_at: Utc::now(),
+            sequence: None,
+        }
+    }
+
+    fn publish_cross(state: &AppState, buy_ask: f64, sell_bid: f64) {
+        state.sink().publish_book(book(
+            Exchange::Coincheck,
+            Pair::EthJpy,
+            buy_ask - 100.0,
+            buy_ask,
+        ));
+        state.sink().publish_book(book(
+            Exchange::GmoCoin,
+            Pair::EthJpy,
+            sell_bid,
+            sell_bid + 100.0,
+        ));
+    }
+
+    #[tokio::test]
+    async fn settings_survive_appstate_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("engine-settings.sqlite");
+        {
+            let state = AppState::new(test_config(&db)).unwrap();
+            let mut settings = state.settings();
+            settings.trade_size_jpy = 77_000.0;
+            settings.min_net_bps = 3.5;
+            settings.fee_mode = FeeMode::MakerTaker;
+            state.apply_settings(settings).unwrap();
+        }
+        let state = AppState::new(test_config(&db)).unwrap();
+        let loaded = state.settings();
+        assert!((loaded.trade_size_jpy - 77_000.0).abs() < 1e-9);
+        assert!((loaded.min_net_bps - 3.5).abs() < 1e-9);
+        assert_eq!(loaded.fee_mode, FeeMode::MakerTaker);
+    }
+
+    #[tokio::test]
+    async fn cli_override_overlays_persisted_without_wiping() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cli-override.sqlite");
+        {
+            let state = AppState::new(test_config(&db)).unwrap();
+            let mut settings = state.settings();
+            settings.trade_size_jpy = 80_000.0;
+            settings.min_net_bps = 6.0;
+            settings.cooldown_ms = 1_111;
+            state.apply_settings(settings).unwrap();
+        }
+        let mut config = test_config(&db);
+        config.trade_size_jpy = 125_000.0;
+        let overrides = CliOverrides {
+            trade_size_jpy: true,
+            ..CliOverrides::default()
+        };
+        let state = AppState::from_cli(config, overrides).unwrap();
+        let loaded = state.settings();
+        assert!((loaded.trade_size_jpy - 125_000.0).abs() < 1e-9);
+        assert!((loaded.min_net_bps - 6.0).abs() < 1e-9);
+        assert_eq!(loaded.cooldown_ms, 1_111);
+    }
+
+    #[tokio::test]
+    async fn scanner_hot_reloads_trade_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hot-reload.sqlite");
+        let state = AppState::new(test_config(&db)).unwrap();
+        publish_cross(&state, 250_000.0, 251_000.0);
+        scan_once(&state).await.unwrap();
+        let first = state
+            .opportunities()
+            .into_iter()
+            .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            .unwrap();
+        assert!((first.trade_size_jpy - 50_000.0).abs() < 1e-9);
+
+        let mut settings = state.settings();
+        settings.trade_size_jpy = 90_000.0;
+        state.apply_settings(settings).unwrap();
+        scan_once(&state).await.unwrap();
+        let second = state
+            .opportunities()
+            .into_iter()
+            .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            .unwrap();
+        assert!((second.trade_size_jpy - 90_000.0).abs() < 1e-9);
+        assert!(second.qty > first.qty);
+    }
+
+    #[tokio::test]
+    async fn paper_pause_blocks_engine_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pause.sqlite");
+        let state = AppState::new(test_config(&db)).unwrap();
+        state.set_paper_paused(true).unwrap();
+        publish_cross(&state, 250_000.0, 252_000.0);
+        scan_once(&state).await.unwrap();
+        assert!(state.trades().is_empty());
+        state.set_paper_paused(false).unwrap();
+        scan_once(&state).await.unwrap();
+        assert!(!state.trades().is_empty());
+    }
+
+    #[tokio::test]
+    async fn daily_max_loss_auto_pauses_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("max-loss.sqlite");
+        let state = AppState::new(test_config(&db)).unwrap();
+        let mut settings = state.settings();
+        settings.min_net_bps = -100.0;
+        settings.cooldown_ms = 0;
+        settings.daily_max_loss_jpy = Some(50.0);
+        state.apply_settings(settings).unwrap();
+
+        // Both directions lose, so the best executable route still prints a
+        // realized loss larger than the ¥50 daily cap.
+        state.sink().publish_book(book(
+            Exchange::Coincheck,
+            Pair::EthJpy,
+            249_000.0,
+            250_000.0,
+        ));
+        state
+            .sink()
+            .publish_book(book(Exchange::GmoCoin, Pair::EthJpy, 248_000.0, 251_000.0));
+        scan_once(&state).await.unwrap();
+        assert!(
+            !state.trades().is_empty(),
+            "expected a losing paper fill before the daily cap check"
+        );
+
+        let live = state.settings();
+        assert!(live.paper_paused);
+        let reason = state.pause_reason().unwrap();
+        assert!(reason.starts_with("Daily max loss"), "{reason}");
+
+        let dash = state.dashboard_state().await;
+        assert!(dash.settings.paper_paused);
+        assert!(dash.pause_reason.unwrap().starts_with("Daily max loss"));
+
+        drop(state);
+        let reopened = AppState::new(test_config(&db)).unwrap();
+        assert!(reopened.settings().paper_paused);
+        assert!(reopened
+            .pause_reason()
+            .unwrap()
+            .starts_with("Daily max loss"));
+    }
+
+    #[tokio::test]
+    async fn paper_reset_uses_live_start_capital() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("reset-capital.sqlite");
+        let state = AppState::new(test_config(&db)).unwrap();
+        let mut settings = state.settings();
+        settings.start_jpy_per_exchange = 123_000.0;
+        settings.start_coin_jpy_per_exchange = 50_000.0;
+        state.apply_settings(settings).unwrap();
+        state.reset_paper().await;
+        let dash = state.dashboard_state().await;
+        let jpy: f64 = dash.portfolio.exchanges.iter().map(|e| e.jpy).sum();
+        assert!((jpy - 492_000.0).abs() < 1.0);
+    }
 }

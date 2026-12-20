@@ -598,11 +598,12 @@ impl LiveController {
                 *pnl += execution.realized_pnl_jpy;
                 let current = *pnl;
                 drop(pnl);
-                if current <= -settings.daily_max_loss_jpy {
-                    self.disarm(format!(
-                        "daily max loss breached: live realized P&L ¥{current:.0} ≤ −¥{:.0}",
-                        settings.daily_max_loss_jpy
-                    ));
+                if let Some(cap) = settings.daily_max_loss_jpy {
+                    if current <= -cap {
+                        self.disarm(format!(
+                            "daily max loss breached: live realized P&L ¥{current:.0} ≤ −¥{cap:.0}"
+                        ));
+                    }
                 }
             }
             LiveOutcome::UnhedgedLeg => {
@@ -679,10 +680,12 @@ impl LiveController {
     /// Apply daily-loss check against current live P&L (tests / settings updates).
     pub fn check_daily_loss(&self, settings: &RuntimeSettings) {
         let pnl = *self.inner.live_pnl.read();
-        if self.is_armed() && pnl <= -settings.daily_max_loss_jpy {
-            self.disarm(format!(
-                "daily max loss breached: live realized P&L ¥{pnl:.0}"
-            ));
+        if let Some(cap) = settings.daily_max_loss_jpy {
+            if self.is_armed() && pnl <= -cap {
+                self.disarm(format!(
+                    "daily max loss breached: live realized P&L ¥{pnl:.0}"
+                ));
+            }
         }
     }
 

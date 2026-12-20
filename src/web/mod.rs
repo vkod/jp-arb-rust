@@ -5,10 +5,11 @@
 //! Browsers open `/ws` and receive a JSON [`DashboardState`] every ~300 ms.
 //! REST endpoints exist for curl, tests, and clients that cannot hold a socket.
 
-use crate::engine::AppState;
+use crate::engine::{AppState, ApplySettingsError};
 use crate::live::ArmBody;
-use crate::settings::SettingsPatch;
+use crate::settings::{parse_settings_update, RuntimeSettings, SettingsErrors};
 use crate::types::FeeMode;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -16,6 +17,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
@@ -38,8 +40,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fee-mode", post(api_fee_mode))
         .route(
             "/api/settings",
-            get(api_settings_get).post(api_settings_post),
+            get(api_settings_get)
+                .put(api_settings_put)
+                .post(api_settings_put),
         )
+        .route("/api/settings/reset", post(api_settings_reset))
+        .route("/api/paper/pause", post(api_paper_pause))
         .route("/api/live/arm", post(api_live_arm))
         .route("/api/live/disarm", post(api_live_disarm))
         .route("/api/live/kill", post(api_live_kill))
@@ -106,7 +112,8 @@ async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn api_paper_reset(State(state): State<AppState>) -> impl IntoResponse {
     state.reset_paper().await;
-    Json(serde_json::json!({"ok": true}))
+    state.publish_now().await;
+    Json(json!({"ok": true}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,42 +123,150 @@ struct FeeModeBody {
 
 async fn api_fee_mode(State(state): State<AppState>, Json(body): Json<FeeModeBody>) -> Response {
     match FeeMode::parse_label(&body.fee_mode) {
-        Some(mode) => {
-            state.set_fee_mode(mode);
-            Json(serde_json::json!({"ok": true, "fee_mode": mode})).into_response()
-        }
+        Some(mode) => match state.set_fee_mode(mode) {
+            Ok(()) => {
+                state.publish_now().await;
+                Json(json!({"ok": true, "fee_mode": mode})).into_response()
+            }
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": err.to_string()})),
+            )
+                .into_response(),
+        },
         None => (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": "unknown fee_mode"})),
+            Json(json!({"ok": false, "error": "unknown fee_mode"})),
         )
             .into_response(),
     }
 }
 
 async fn api_settings_get(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.settings())
+    Json(settings_payload(&state))
 }
 
-async fn api_settings_post(
-    State(state): State<AppState>,
-    Json(patch): Json<SettingsPatch>,
-) -> Response {
-    match state.update_settings(&patch) {
-        Ok(settings) => Json(serde_json::json!({"ok": true, "settings": settings})).into_response(),
+async fn api_settings_put(State(state): State<AppState>, body: Bytes) -> Response {
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "errors": [{"field": "body", "message": format!("invalid JSON: {err}")}]
+                })),
+            )
+                .into_response();
+        }
+    };
+    let current = state.settings();
+    match parse_settings_update(&value, &current) {
+        Ok(next) => match state.apply_settings(next) {
+            Ok(saved) => {
+                state.publish_now().await;
+                Json(json!({
+                    "ok": true,
+                    "settings": saved,
+                    "defaults": RuntimeSettings::default(),
+                    "pause_reason": state.pause_reason(),
+                }))
+                .into_response()
+            }
+            Err(ApplySettingsError::Invalid(errors)) => settings_error_response(errors),
+            Err(ApplySettingsError::Persist(message)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": message})),
+            )
+                .into_response(),
+        },
+        Err(errors) => settings_error_response(errors),
+    }
+}
+
+async fn api_settings_reset(State(state): State<AppState>) -> Response {
+    match state.reset_settings() {
+        Ok(settings) => {
+            state.publish_now().await;
+            Json(json!({
+                "ok": true,
+                "settings": settings,
+                "defaults": RuntimeSettings::default(),
+                "pause_reason": state.pause_reason(),
+            }))
+            .into_response()
+        }
         Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": err.to_string()})),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": err.to_string()})),
         )
             .into_response(),
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct PauseBody {
+    paused: Option<bool>,
+}
+
+async fn api_paper_pause(State(state): State<AppState>, body: Bytes) -> Response {
+    let paused = if body.is_empty() {
+        !state.settings().paper_paused
+    } else {
+        match serde_json::from_slice::<PauseBody>(&body) {
+            Ok(parsed) => parsed.paused.unwrap_or(!state.settings().paper_paused),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "errors": [{"field": "body", "message": format!("invalid JSON: {err}")}]
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match state.set_paper_paused(paused) {
+        Ok(settings) => {
+            state.publish_now().await;
+            Json(json!({
+                "ok": true,
+                "settings": settings,
+                "pause_reason": state.pause_reason(),
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+fn settings_payload(state: &AppState) -> Value {
+    json!({
+        "ok": true,
+        "settings": state.settings(),
+        "defaults": RuntimeSettings::default(),
+        "pause_reason": state.pause_reason(),
+    })
+}
+
+fn settings_error_response(errors: SettingsErrors) -> Response {
+    (StatusCode::BAD_REQUEST, Json(errors)).into_response()
+}
+
 async fn api_live_arm(State(state): State<AppState>, Json(body): Json<ArmBody>) -> Response {
     match state.live().arm(&body.confirm) {
-        Ok(()) => Json(state.live().dashboard()).into_response(),
+        Ok(()) => {
+            state.publish_now().await;
+            Json(state.live().dashboard()).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": err.to_string()})),
+            Json(json!({"ok": false, "error": err.to_string()})),
         )
             .into_response(),
     }
@@ -159,11 +274,13 @@ async fn api_live_arm(State(state): State<AppState>, Json(body): Json<ArmBody>) 
 
 async fn api_live_disarm(State(state): State<AppState>) -> impl IntoResponse {
     state.live().disarm("manual disarm");
+    state.publish_now().await;
     Json(state.live().dashboard())
 }
 
 async fn api_live_kill(State(state): State<AppState>) -> impl IntoResponse {
     let _ = state.live().kill("kill switch").await;
+    state.publish_now().await;
     Json(state.live().dashboard())
 }
 
@@ -173,6 +290,7 @@ async fn api_live_orders(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn api_live_sync_balances(State(state): State<AppState>) -> impl IntoResponse {
     state.live().sync_balances().await;
+    state.publish_now().await;
     Json(state.live().dashboard())
 }
 

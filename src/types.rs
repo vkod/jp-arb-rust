@@ -525,8 +525,12 @@ pub struct DashboardState {
     pub log: Vec<LogEntry>,
     /// Recent paper trades.
     pub trades: Vec<PaperTrade>,
-    /// Runtime settings (never includes secrets).
+    /// Live runtime settings currently driving the engine.
     pub settings: crate::settings::RuntimeSettings,
+    /// Why paper trading is paused, if it is.
+    pub pause_reason: Option<String>,
+    /// Today's realized paper P&L in JPY (JST calendar day).
+    pub daily_realized_pnl_jpy: f64,
     /// Live-trading status, venue balances, and recent live orders.
     pub live: crate::live::LiveDashboard,
 }

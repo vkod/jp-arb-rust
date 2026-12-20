@@ -12,20 +12,21 @@
 //! books still appear in the matrix with `depth_ok = false` so the UI can
 //! show why a fat top-of-book spread is not actually takeable.
 
-use crate::config::{buy_cash_out, sell_cash_in, Config};
+use crate::config::{buy_cash_out, sell_cash_in};
 use crate::orderbook::OrderBookEngine;
+use crate::settings::RuntimeSettings;
 use crate::types::{Exchange, FeeMode, OrderBook, Pair, SpreadOpportunity};
 use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 
-/// Scan every live route for `fee_mode`.
+/// Scan every live route using the current runtime settings.
 pub fn scan_opportunities(
     books: &HashMap<(Exchange, Pair), OrderBook>,
-    config: &Config,
-    fee_mode: FeeMode,
+    settings: &RuntimeSettings,
     now: DateTime<Utc>,
 ) -> Vec<SpreadOpportunity> {
-    let max_age = Duration::seconds(config.stale_secs as i64);
+    let max_age = Duration::seconds(settings.stale_secs as i64);
+    let fee_mode = settings.fee_mode;
     let mut out = Vec::new();
 
     for pair in Pair::ALL {
@@ -34,9 +35,9 @@ pub fn scan_opportunities(
                 if buy_ex == sell_ex {
                     continue;
                 }
-                if let Some(opp) =
-                    quote_route(books, config, fee_mode, pair, buy_ex, sell_ex, now, max_age)
-                {
+                if let Some(opp) = quote_route(
+                    books, settings, fee_mode, pair, buy_ex, sell_ex, now, max_age,
+                ) {
                     out.push(opp);
                 }
             }
@@ -67,7 +68,7 @@ pub fn best_opportunity(opps: &[SpreadOpportunity]) -> Option<SpreadOpportunity>
 #[allow(clippy::too_many_arguments)]
 fn quote_route(
     books: &HashMap<(Exchange, Pair), OrderBook>,
-    config: &Config,
+    settings: &RuntimeSettings,
     fee_mode: FeeMode,
     pair: Pair,
     buy_ex: Exchange,
@@ -85,7 +86,7 @@ fn quote_route(
     let buy_engine = OrderBookEngine::from_snapshot(buy_book);
     let sell_engine = OrderBookEngine::from_snapshot(sell_book);
 
-    let buy_fill = buy_engine.buy_for_jpy(config.trade_size_jpy)?;
+    let buy_fill = buy_engine.buy_for_jpy(settings.trade_size_jpy)?;
     let qty = buy_fill.filled_qty;
     let sell_fill = sell_engine.effective_sell_price(qty)?;
 
@@ -98,8 +99,8 @@ fn quote_route(
         sell_fill.vwap * sell_fill.filled_qty
     };
 
-    let buy_fees = config.fees(buy_ex, pair);
-    let sell_fees = config.fees(sell_ex, pair);
+    let buy_fees = settings.fees(buy_ex, pair);
+    let sell_fees = settings.fees(sell_ex, pair);
     let buy_fee = buy_fees.buy_fee(fee_mode);
     let sell_fee = sell_fees.sell_fee(fee_mode);
 
@@ -124,7 +125,7 @@ fn quote_route(
         pair,
         buy_exchange: buy_ex,
         sell_exchange: sell_ex,
-        trade_size_jpy: config.trade_size_jpy,
+        trade_size_jpy: settings.trade_size_jpy,
         qty,
         buy_vwap: buy_fill.vwap,
         sell_vwap: sell_fill.vwap,
@@ -186,22 +187,8 @@ mod tests {
         }
     }
 
-    fn cfg() -> Config {
-        Config {
-            port: 8080,
-            bind: "127.0.0.1".into(),
-            trade_size_jpy: 50_000.0,
-            min_net_bps: 0.0,
-            demo: true,
-            db_path: "test.sqlite".into(),
-            start_jpy_per_exchange: 500_000.0,
-            start_coin_jpy_per_exchange: 500_000.0,
-            binance_bnb_discount: false,
-            fee_mode: "TakerTaker".into(),
-            stale_secs: 10,
-            cooldown_ms: 2_500,
-            live: false,
-        }
+    fn cfg() -> RuntimeSettings {
+        RuntimeSettings::default()
     }
 
     #[test]
@@ -217,7 +204,7 @@ mod tests {
             (Exchange::GmoCoin, Pair::EthJpy),
             book(Exchange::GmoCoin, Pair::EthJpy, 251_000.0, 251_100.0, now),
         );
-        let opps = scan_opportunities(&books, &cfg(), FeeMode::TakerTaker, now);
+        let opps = scan_opportunities(&books, &cfg(), now);
         let route = opps
             .iter()
             .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
@@ -253,8 +240,70 @@ mod tests {
                 now,
             ),
         );
-        let opps = scan_opportunities(&books, &cfg(), FeeMode::TakerTaker, now);
+        let opps = scan_opportunities(&books, &cfg(), now);
         assert!(opps.is_empty());
+    }
+
+    #[test]
+    fn live_stale_secs_hot_reload() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 3, 0, 0).unwrap();
+        let aged = now - Duration::seconds(8);
+        let mut books = HashMap::new();
+        books.insert(
+            (Exchange::Coincheck, Pair::BtcJpy),
+            book(
+                Exchange::Coincheck,
+                Pair::BtcJpy,
+                7_500_000.0,
+                7_500_100.0,
+                aged,
+            ),
+        );
+        books.insert(
+            (Exchange::Bitbank, Pair::BtcJpy),
+            book(
+                Exchange::Bitbank,
+                Pair::BtcJpy,
+                7_510_000.0,
+                7_510_100.0,
+                now,
+            ),
+        );
+        let mut settings = cfg();
+        settings.stale_secs = 10;
+        assert!(!scan_opportunities(&books, &settings, now).is_empty());
+        settings.stale_secs = 5;
+        assert!(scan_opportunities(&books, &settings, now).is_empty());
+    }
+
+    #[test]
+    fn live_trade_size_changes_vwap_clip() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 3, 0, 0).unwrap();
+        let mut books = HashMap::new();
+        books.insert(
+            (Exchange::Coincheck, Pair::EthJpy),
+            book(Exchange::Coincheck, Pair::EthJpy, 249_000.0, 250_000.0, now),
+        );
+        books.insert(
+            (Exchange::GmoCoin, Pair::EthJpy),
+            book(Exchange::GmoCoin, Pair::EthJpy, 251_000.0, 251_100.0, now),
+        );
+        let mut settings = cfg();
+        settings.trade_size_jpy = 50_000.0;
+        let small = scan_opportunities(&books, &settings, now);
+        settings.trade_size_jpy = 80_000.0;
+        let large = scan_opportunities(&books, &settings, now);
+        let s = small
+            .iter()
+            .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            .unwrap();
+        let l = large
+            .iter()
+            .find(|o| o.buy_exchange == Exchange::Coincheck && o.sell_exchange == Exchange::GmoCoin)
+            .unwrap();
+        assert!((s.trade_size_jpy - 50_000.0).abs() < 1e-9);
+        assert!((l.trade_size_jpy - 80_000.0).abs() < 1e-9);
+        assert!(l.qty > s.qty);
     }
 
     #[test]
@@ -269,8 +318,12 @@ mod tests {
             (Exchange::Coincheck, Pair::EthJpy),
             book(Exchange::Coincheck, Pair::EthJpy, 250_200.0, 250_300.0, now),
         );
-        let taker = scan_opportunities(&books, &cfg(), FeeMode::TakerTaker, now);
-        let maker = scan_opportunities(&books, &cfg(), FeeMode::MakerTaker, now);
+        let mut taker_settings = cfg();
+        taker_settings.fee_mode = FeeMode::TakerTaker;
+        let mut maker_settings = cfg();
+        maker_settings.fee_mode = FeeMode::MakerTaker;
+        let taker = scan_opportunities(&books, &taker_settings, now);
+        let maker = scan_opportunities(&books, &maker_settings, now);
         let t = taker
             .iter()
             .find(|o| o.buy_exchange == Exchange::GmoCoin && o.sell_exchange == Exchange::Coincheck)
@@ -281,6 +334,46 @@ mod tests {
             .unwrap();
         // Maker buy on GMO earns a rebate; taker buy pays 0.05%.
         assert!(m.net_pct > t.net_pct);
+    }
+
+    #[test]
+    fn binance_bnb_discount_hot_reload_changes_fees() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 3, 0, 0).unwrap();
+        let mut books = HashMap::new();
+        books.insert(
+            (Exchange::BinanceJapan, Pair::EthJpy),
+            book(
+                Exchange::BinanceJapan,
+                Pair::EthJpy,
+                249_000.0,
+                250_000.0,
+                now,
+            ),
+        );
+        books.insert(
+            (Exchange::Coincheck, Pair::EthJpy),
+            book(Exchange::Coincheck, Pair::EthJpy, 251_000.0, 251_100.0, now),
+        );
+        let mut full = cfg();
+        full.binance_bnb_discount = false;
+        let mut discounted = cfg();
+        discounted.binance_bnb_discount = true;
+        let a = scan_opportunities(&books, &full, now);
+        let b = scan_opportunities(&books, &discounted, now);
+        let route_a = a
+            .iter()
+            .find(|o| {
+                o.buy_exchange == Exchange::BinanceJapan && o.sell_exchange == Exchange::Coincheck
+            })
+            .unwrap();
+        let route_b = b
+            .iter()
+            .find(|o| {
+                o.buy_exchange == Exchange::BinanceJapan && o.sell_exchange == Exchange::Coincheck
+            })
+            .unwrap();
+        assert!(route_b.net_pct > route_a.net_pct);
+        assert!(route_b.fee_pct < route_a.fee_pct);
     }
 
     #[test]

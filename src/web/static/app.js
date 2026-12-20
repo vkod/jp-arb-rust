@@ -15,8 +15,23 @@ const FEE_HINT = {
 let selectedPair = "ETH/JPY";
 let feeMode = "TakerTaker";
 let lastState = null;
+let settingsOpen = false;
+let settingsDirty = false;
+let draftFeeMode = "TakerTaker";
+let toastTimer = null;
 let blotter = "paper";
 let haltDismissed = false;
+
+const LIMITS = {
+  trade_size_jpy: [1000, 10000000],
+  min_net_bps: [-100, 1000],
+  cooldown_ms: [0, 600000],
+  stale_secs: [1, 300],
+  start_jpy_per_exchange: [0, 100000000],
+  start_coin_jpy_per_exchange: [0, 100000000],
+  max_trade_jpy: [1000, 5000000],
+  max_consecutive_errors: [1, 20],
+};
 
 function $(id) { return document.getElementById(id); }
 
@@ -200,7 +215,8 @@ function renderHealth(state) {
   }
 
   const p = state.portfolio || {};
-  const pnl = p.realized_pnl_jpy || 0;
+  const daily = state.daily_realized_pnl_jpy;
+  const pnl = (daily === null || daily === undefined) ? (p.realized_pnl_jpy || 0) : daily;
   $("kpi-pnl").textContent = `${pnl >= 0 ? "+" : "−"}¥${Math.abs(Math.round(pnl)).toLocaleString("en-US")}`;
   const fills = p.fill_count || 0;
   const wins = p.win_count || 0;
@@ -222,6 +238,176 @@ function renderHealth(state) {
     btn.classList.toggle("on", btn.dataset.mode === state.fee_mode);
   });
   feeMode = state.fee_mode || feeMode;
+}
+
+function isAutoPause(reason) {
+  return !!(reason && String(reason).startsWith("Daily max loss"));
+}
+
+function renderPause(state) {
+  const settings = state.settings || {};
+  const paused = !!settings.paper_paused;
+  const reason = state.pause_reason || "";
+  const auto = paused && isAutoPause(reason);
+  const pauseBtn = $("pause-btn");
+  const drawerBtn = $("drawer-pause-btn");
+  const badge = $("pause-badge");
+  const banner = $("pause-banner");
+  pauseBtn.textContent = paused ? "Resume Paper" : "Pause Paper";
+  drawerBtn.textContent = paused ? "Resume Paper" : "Pause Paper";
+  pauseBtn.classList.toggle("paused", paused && !auto);
+  pauseBtn.classList.toggle("auto", auto);
+  drawerBtn.classList.toggle("paused", paused && !auto);
+  drawerBtn.classList.toggle("auto", auto);
+  badge.classList.toggle("hidden", !paused);
+  badge.classList.toggle("auto", auto);
+  badge.textContent = auto ? "AUTO-PAUSED" : "PAUSED";
+  banner.classList.toggle("hidden", !paused);
+  banner.classList.toggle("auto", auto);
+  $("pause-banner-title").textContent = auto ? "Paper trading auto-paused" : "Paper trading paused";
+  $("pause-banner-reason").textContent = reason || (paused ? "Operator kill switch is on." : "");
+  $("drawer-pause-reason").textContent = paused ? (reason || "Paused") : "Paper trading is active.";
+}
+
+function fillSettingsForm(settings) {
+  if (!settings) return;
+  $("set-trade-size").value = settings.trade_size_jpy;
+  $("set-min-net").value = settings.min_net_bps;
+  $("set-bnb").checked = !!settings.binance_bnb_discount;
+  $("set-max-loss").value = settings.daily_max_loss_jpy == null ? "" : settings.daily_max_loss_jpy;
+  $("set-cooldown").value = settings.cooldown_ms;
+  $("set-stale").value = settings.stale_secs;
+  $("set-start-jpy").value = settings.start_jpy_per_exchange;
+  $("set-start-coin").value = settings.start_coin_jpy_per_exchange;
+  $("set-max-trade").value = settings.max_trade_jpy;
+  $("set-max-errors").value = settings.max_consecutive_errors;
+  draftFeeMode = settings.fee_mode || "TakerTaker";
+  document.querySelectorAll("#settings-fee-tabs .tab").forEach(btn => {
+    btn.classList.toggle("on", btn.dataset.mode === draftFeeMode);
+  });
+}
+
+function clearFieldErrors() {
+  document.querySelectorAll("#settings-form .err").forEach(el => { el.textContent = ""; });
+}
+
+function showFieldErrors(errors) {
+  clearFieldErrors();
+  (errors || []).forEach(err => {
+    const el = document.querySelector(`#settings-form .err[data-err="${err.field}"]`);
+    if (el) el.textContent = err.message;
+  });
+}
+
+function readSettingsForm() {
+  const maxLossRaw = $("set-max-loss").value.trim();
+  return {
+    trade_size_jpy: Number($("set-trade-size").value),
+    min_net_bps: Number($("set-min-net").value),
+    fee_mode: draftFeeMode,
+    binance_bnb_discount: $("set-bnb").checked,
+    cooldown_ms: Number($("set-cooldown").value),
+    stale_secs: Number($("set-stale").value),
+    paper_paused: !!(lastState && lastState.settings && lastState.settings.paper_paused),
+    daily_max_loss_jpy: maxLossRaw === "" ? null : Number(maxLossRaw),
+    start_jpy_per_exchange: Number($("set-start-jpy").value),
+    start_coin_jpy_per_exchange: Number($("set-start-coin").value),
+    max_trade_jpy: Number($("set-max-trade").value),
+    max_consecutive_errors: Number($("set-max-errors").value),
+  };
+}
+
+function validateClient(settings) {
+  const errors = [];
+  const checkRange = (field, value, integer) => {
+    const [min, max] = LIMITS[field];
+    if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+      errors.push({ field, message: `must be between ${min} and ${max}` });
+    }
+  };
+  checkRange("trade_size_jpy", settings.trade_size_jpy, false);
+  checkRange("min_net_bps", settings.min_net_bps, false);
+  checkRange("cooldown_ms", settings.cooldown_ms, true);
+  checkRange("stale_secs", settings.stale_secs, true);
+  checkRange("start_jpy_per_exchange", settings.start_jpy_per_exchange, false);
+  checkRange("start_coin_jpy_per_exchange", settings.start_coin_jpy_per_exchange, false);
+  checkRange("max_trade_jpy", settings.max_trade_jpy, false);
+  checkRange("max_consecutive_errors", settings.max_consecutive_errors, true);
+  if (settings.daily_max_loss_jpy !== null && (!(settings.daily_max_loss_jpy > 0) || !Number.isFinite(settings.daily_max_loss_jpy))) {
+    errors.push({ field: "daily_max_loss_jpy", message: "must be empty (unlimited) or a positive JPY amount" });
+  }
+  return errors;
+}
+
+function showToast(text) {
+  const toast = $("toast");
+  toast.textContent = text || "Saved & active";
+  toast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.add("hidden"), 2200);
+}
+
+function setDrawer(open) {
+  settingsOpen = open;
+  $("settings-drawer").classList.toggle("open", open);
+  $("settings-drawer").setAttribute("aria-hidden", open ? "false" : "true");
+  $("drawer-backdrop").classList.toggle("hidden", !open);
+  if (open && lastState && lastState.settings && !settingsDirty) fillSettingsForm(lastState.settings);
+}
+
+async function saveSettings() {
+  const status = $("settings-status");
+  const payload = readSettingsForm();
+  const clientErrors = validateClient(payload);
+  if (clientErrors.length) {
+    showFieldErrors(clientErrors);
+    status.textContent = "Fix the highlighted fields before saving.";
+    status.classList.add("bad");
+    return;
+  }
+  status.classList.remove("bad");
+  status.textContent = "Saving…";
+  const res = await fetch("/api/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    showFieldErrors(body.errors || []);
+    status.textContent = (body.errors && body.errors[0] && body.errors[0].message) || body.error || "Save failed.";
+    status.classList.add("bad");
+    return;
+  }
+  settingsDirty = false;
+  clearFieldErrors();
+  fillSettingsForm(body.settings);
+  status.textContent = "Saved & active";
+  showToast("Saved & active");
+}
+
+async function resetSettings() {
+  const res = await fetch("/api/settings/reset", { method: "POST" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    $("settings-status").textContent = body.error || "Reset failed.";
+    $("settings-status").classList.add("bad");
+    return;
+  }
+  settingsDirty = false;
+  fillSettingsForm(body.settings);
+  $("settings-status").classList.remove("bad");
+  $("settings-status").textContent = "Defaults restored and active";
+  showToast("Saved & active");
+}
+
+async function togglePause() {
+  const paused = !(lastState && lastState.settings && lastState.settings.paper_paused);
+  await fetch("/api/paper/pause", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paused }),
+  });
 }
 
 function renderVenues(state) {
@@ -282,24 +468,17 @@ function renderLiveChrome(state) {
   }
 }
 
-function fillSettingsForm(settings) {
-  const form = $("settings-form");
-  if (!form || !settings) return;
-  for (const key of ["trade_size_jpy", "min_net_bps", "cooldown_ms", "daily_max_loss_jpy", "max_trade_jpy", "max_consecutive_errors"]) {
-    if (form.elements[key] && settings[key] != null) form.elements[key].value = settings[key];
-  }
-}
-
 function render(state) {
   lastState = state;
   renderHealth(state);
+  renderPause(state);
   renderLiveChrome(state);
   renderMatrix(state);
   renderVenues(state);
   renderPortfolio(state);
   renderLog(state);
   renderLiveBlotter(state);
-  fillSettingsForm(state.settings);
+  if (settingsOpen && !settingsDirty && state.settings) fillSettingsForm(state.settings);
 }
 
 function connectWs() {
@@ -340,9 +519,23 @@ document.addEventListener("click", async (ev) => {
       body: JSON.stringify({ fee_mode: feeMode }),
     });
   }
-  if (ev.target.id === "reset-btn") {
+  const settingsFeeBtn = ev.target.closest("#settings-fee-tabs .tab");
+  if (settingsFeeBtn) {
+    draftFeeMode = settingsFeeBtn.dataset.mode;
+    settingsDirty = true;
+    document.querySelectorAll("#settings-fee-tabs .tab").forEach(btn => {
+      btn.classList.toggle("on", btn.dataset.mode === draftFeeMode);
+    });
+  }
+  if (ev.target.closest("#reset-btn")) {
     await fetch("/api/paper/reset", { method: "POST" });
   }
+  if (ev.target.closest("#pause-btn") || ev.target.closest("#drawer-pause-btn")) {
+    await togglePause();
+  }
+  if (ev.target.closest("#settings-btn")) setDrawer(true);
+  if (ev.target.closest("#settings-close") || ev.target.id === "drawer-backdrop") setDrawer(false);
+  if (ev.target.closest("#settings-reset")) await resetSettings();
   const blotterBtn = ev.target.closest("#blotter-tabs .tab");
   if (blotterBtn) {
     blotter = blotterBtn.dataset.blotter;
@@ -358,7 +551,7 @@ document.addEventListener("click", async (ev) => {
       `<li>Active venues: <b>${venues.join(", ") || "none"}</b></li>`,
       `<li>trade_size_jpy: <b>¥${Math.round(settings.trade_size_jpy || lastState.trade_size_jpy || 0).toLocaleString("en-US")}</b></li>`,
       `<li>max_trade_jpy: <b>¥${Math.round(settings.max_trade_jpy || 0).toLocaleString("en-US")}</b></li>`,
-      `<li>daily_max_loss_jpy: <b>¥${Math.round(settings.daily_max_loss_jpy || 0).toLocaleString("en-US")}</b></li>`,
+      `<li>daily_max_loss_jpy: <b>${settings.daily_max_loss_jpy == null ? "unlimited" : "¥" + Math.round(settings.daily_max_loss_jpy).toLocaleString("en-US")}</b></li>`,
       `<li>--live flag: <b>${live.live_flag ? "enabled" : "NOT SET — arming will be rejected"}</b></li>`,
     ].join("");
     $("arm-confirm").value = "";
@@ -382,18 +575,12 @@ document.addEventListener("click", async (ev) => {
       haltDismissed = false;
     }
   }
-  if (ev.target.id === "disarm-btn") {
-    await fetch("/api/live/disarm", { method: "POST" });
-  }
+  if (ev.target.id === "disarm-btn") await fetch("/api/live/disarm", { method: "POST" });
   if (ev.target.id === "kill-btn") {
     haltDismissed = false;
     await fetch("/api/live/kill", { method: "POST" });
   }
-  if (ev.target.id === "sync-bal-btn") {
-    await fetch("/api/live/sync-balances", { method: "POST" });
-  }
-  if (ev.target.id === "settings-btn") $("settings-drawer").classList.remove("hidden");
-  if (ev.target.id === "settings-close") $("settings-drawer").classList.add("hidden");
+  if (ev.target.id === "sync-bal-btn") await fetch("/api/live/sync-balances", { method: "POST" });
   if (ev.target.id === "halt-dismiss") {
     haltDismissed = true;
     $("halt-banner").classList.add("hidden");
@@ -402,30 +589,14 @@ document.addEventListener("click", async (ev) => {
 
 $("settings-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const form = ev.target;
-  const patch = {
-    trade_size_jpy: Number(form.elements.trade_size_jpy.value),
-    min_net_bps: Number(form.elements.min_net_bps.value),
-    cooldown_ms: Number(form.elements.cooldown_ms.value),
-    daily_max_loss_jpy: Number(form.elements.daily_max_loss_jpy.value),
-    max_trade_jpy: Number(form.elements.max_trade_jpy.value),
-    max_consecutive_errors: Number(form.elements.max_consecutive_errors.value),
-  };
-  const res = await fetch("/api/settings", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(patch),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    $("settings-error").textContent = body.error || "settings rejected";
-    $("settings-error").classList.remove("hidden");
-  } else {
-    $("settings-error").classList.add("hidden");
-    $("settings-drawer").classList.add("hidden");
-  }
+  await saveSettings();
 });
+$("settings-form").addEventListener("input", () => { settingsDirty = true; });
+$("settings-form").addEventListener("change", () => { settingsDirty = true; });
 
 renderTabs();
 connectWs();
 setInterval(pollFallback, 1500);
+fetch("/api/settings").then(r => r.ok ? r.json() : null).then(body => {
+  if (body && body.settings) fillSettingsForm(body.settings);
+}).catch(() => {});

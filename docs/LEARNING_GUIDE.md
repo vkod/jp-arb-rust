@@ -90,7 +90,7 @@ The scanner spends `--trade-size-jpy` on the buy venue, then sells **that same q
 
 ### 1.5 Staleness
 
-A frozen book is more dangerous than a missing book: it prints phantom arbs against a live venue. Every snapshot carries `updated_at`. `src/arb.rs` drops any route whose buy or sell book is older than `--stale-secs` (default 10).
+A frozen book is more dangerous than a missing book: it prints phantom arbs against a live venue. Every snapshot carries `updated_at`. `src/arb.rs` drops any route whose buy or sell book is older than the live `stale_secs` setting (CLI default 10). Changing that value in the Command Deck takes effect on the next scan.
 
 ### 1.6 Why paper P&L is not “free money”
 
@@ -120,7 +120,7 @@ You do not need unsafe code for this. The hot path is ordinary safe Rust.
 
 ### 2.2 Crate layout
 
-`src/main.rs` is thin: parse `Config`, build `AppState`, `Engine::spawn()`, `web::serve()`.
+`src/main.rs` is thin: parse `Config`, inspect which flags were passed on the command line, build `AppState` (SQLite settings + CLI overlays), `Engine::spawn()`, `web::serve()`.
 
 Library modules are documented with `//!` (module) and `///` (item) comments. `cargo doc --open` is a reasonable way to read the crate.
 
@@ -207,6 +207,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 Opportunities are rate-limited (one insert per route per 2 seconds). Snapshots of the full matrix land every 5 seconds so you can study multi-day spread history later.
 
+The same database also stores a single `runtime_settings` row: JSON for the live controls plus `updated_at_ms`. On startup the engine loads that row when it exists, otherwise it uses CLI defaults. An explicit command-line flag (`clap` `ValueSource::CommandLine`) overlays only that field and is saved back, so operators can still bump `--trade-size-jpy` without wiping a persisted fee mode or daily loss cap.
+
 ### 2.10 Serving the UI from the binary
 
 ```rust
@@ -222,14 +224,15 @@ Bind address defaults to `0.0.0.0` so the dashboard is reachable in containers; 
 1. `src/types.rs` — vocabulary.
 2. `src/orderbook.rs` + its tests — VWAP.
 3. `src/config.rs` — fees and rebates.
-4. `src/arb.rs` — one route quote.
-5. `src/paper.rs` — inventory accounting.
-6. `src/exchanges/demo.rs` — books without the network.
-7. `src/engine.rs` — how tasks meet.
-8. `src/web/mod.rs` — how the browser meets the engine.
-9. Live feeds last: each venue is a different wire protocol around the same `BookSink`.
-10. `src/credentials.rs` + `src/execution/` — env keys and HMAC adapters.
-11. `src/live.rs` — arming, kill switch, concurrent legs, unhedged halt.
+4. `src/settings.rs` — live controls, validation, CLI overlay.
+5. `src/arb.rs` — one route quote.
+6. `src/paper.rs` — inventory accounting.
+7. `src/exchanges/demo.rs` — books without the network.
+8. `src/engine.rs` — how tasks meet, and how settings hot-reload.
+9. `src/web/mod.rs` — how the browser meets the engine.
+10. Live feeds last: each venue is a different wire protocol around the same `BookSink`.
+11. `src/credentials.rs` + `src/execution/` — env keys and HMAC adapters.
+12. `src/live.rs` — arming, kill switch, concurrent legs, unhedged halt.
 
 ### 2.12 HMAC request signing
 
@@ -244,43 +247,33 @@ Every private venue in this crate authenticates with **HMAC-SHA256** and a hex d
 
 Two rules keep signatures valid:
 
-1. **Sign the exact bytes you send.** GMO, bitbank, and Coincheck POST a JSON string that was serialized once; the same string is both the HMAC body and the HTTP body. Re-serializing with different key order or spacing produces a different MAC.
-2. **Never log the secret.** Credential `Debug` impls redact keys. Adapters store the secret privately and only emit the hex signature.
+1. **Sign the exact bytes you send.** GMO, bitbank, and Coincheck POST a JSON string that was serialized once; the same string is both the HMAC body and the HTTP body.
+2. **Never log the secret.** Credential `Debug` impls redact keys.
 
-Each adapter accepts an injectable `base_url`, so unit tests point at a local Axum mock, recompute the expected HMAC from the captured timestamp/nonce, and assert headers + payloads without touching a real exchange.
+Each adapter accepts an injectable `base_url`, so unit tests point at a local Axum mock and recompute the expected HMAC from the captured timestamp/nonce.
 
 ### 2.13 Double-lock arming and the kill switch
 
-`--live` is necessary but not sufficient. The process always boots with `live_armed = false`. Arming requires:
+`--live` is necessary but not sufficient. The process always boots with `live_armed = false`. Arming requires the `--live` flag, `POST /api/live/arm` with `{ "confirm": "ARM_LIVE" }`, and at least two venues with configured keys. `live_armed` is **never** written to SQLite.
 
-1. the `--live` CLI flag,
-2. `POST /api/live/arm` with `{ "confirm": "ARM_LIVE" }` (the UI modal asks you to type that token),
-3. at least two venues with configured keys.
-
-`live_armed` is **never** written to SQLite. A restart is always paper.
-
-`POST /api/live/kill` is the instant halt: clear the arm bit, persist/broadcast a `kill_reason`, and best-effort `cancel_order` every tracked working order.
+`POST /api/live/kill` clears the arm bit, records a `kill_reason`, and best-effort cancels every tracked working order.
 
 ### 2.14 Leg-risk engineering
 
-Cross-exchange arb is two independent matching engines. The live executor submits both legs with `tokio::join!` and a 5-second per-leg timeout. After both futures settle:
+The live executor submits both legs with `tokio::join!` and a 5-second per-leg timeout. If one side fills and the other rejects, times out, or under-fills, the outcome is `UNHEDGED_LEG`. The engine **auto-disarms**, writes the exact fill quantities to `live_executions`, and raises a persistent red banner.
 
-- both filled (≥99% of requested size) → `FILLED`, realized P&L recorded;
-- one side filled and the other rejected, timed out, or under-filled → `UNHEDGED_LEG`.
-
-An unhedged leg is the dangerous state: you are now long or short the coin on one venue. The engine **auto-disarms**, writes the exact fill quantities to `live_executions`, and raises a persistent red banner. No further live orders fire until a human inspects inventory and re-arms.
-
-A consecutive-error counter trips at `max_consecutive_errors`. Live realized P&L is also checked against `daily_max_loss_jpy`. Either breach disarms the same way.
+A consecutive-error counter trips at `max_consecutive_errors`. When `daily_max_loss_jpy` is set, live realized P&L is checked against that cap as well.
 
 ### 2.15 Exercises
 
-1. Change `--trade-size-jpy` from 50,000 to 500,000 and watch `depth_ok` flip on thinner books.
+1. Change trade size from ¥50,000 to ¥500,000 in **Settings** (or `--trade-size-jpy`) and watch `depth_ok` flip on thinner books.
 2. Toggle Maker-Taker on the dashboard and compare GMO buy routes — the rebate should lift net %.
 3. Run `--demo`, wait for a paper fill, then `POST /api/paper/reset` and confirm equity returns to start.
 4. Stop your network, restart without `--demo`, and watch feeds go red and reconnect with backoff.
 5. Open `jp-arb.sqlite` and `SELECT pair, net_pct, ts FROM spread_snapshots ORDER BY id DESC LIMIT 20`.
-6. Start with `--live` and no keys, try Arm Live, and confirm the API rejects the request.
-7. Read `src/execution/sign.rs` tests and recompute one HMAC with `openssl dgst -sha256 -hmac`.
-8. Run `cargo test unhedged_leg_auto_disarms_and_alerts` and inspect the `UNHEDGED_LEG` row.
+6. Pause paper from the top bar, confirm fills stop, then `SELECT settings_json FROM runtime_settings` and restart — the pause should still be on.
+7. Set a tiny daily max-loss cap, force a losing paper clip in `--demo` with a negative `min_net_bps`, and watch the deck auto-pause with a `pause_reason`.
+8. Start with `--live` and no keys, try Arm Live, and confirm the API rejects the request.
+9. Run `cargo test unhedged_leg_auto_disarms_and_alerts` and inspect the `UNHEDGED_LEG` row.
 
 Phase 2 can place real orders. Treat every arm as a production change: trade-only keys, small `max_trade_jpy`, and the kill switch within reach.

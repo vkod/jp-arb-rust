@@ -19,6 +19,7 @@
 //! | Module | Role |
 //! | --- | --- |
 //! | [`config`] | CLI flags and the per-exchange fee schedule |
+//! | [`settings`] | Live runtime controls persisted in SQLite |
 //! | [`types`] | Shared domain types (`Exchange`, `Pair`, `OrderBook`, …) |
 //! | [`orderbook`] | Sorted books plus depth-aware VWAP fills |
 //! | [`exchanges`] | Live WebSocket feeds and the offline `--demo` generator |
@@ -30,7 +31,6 @@
 //! | [`credentials`] | Env-only API keys (never persisted, never logged) |
 //! | [`execution`] | HMAC-signed private REST adapters + mock venue |
 //! | [`live`] | Double-lock arming, kill switch, live executor |
-//! | [`settings`] | Runtime settings persisted to SQLite |
 
 pub mod arb;
 pub mod config;
@@ -48,3 +48,4 @@ pub mod web;
 
 pub use config::Config;
 pub use engine::Engine;
+pub use settings::RuntimeSettings;

@@ -6,6 +6,7 @@ use http_body_util::BodyExt;
 use jp_arb_rust::config::Config;
 use jp_arb_rust::engine::AppState;
 use jp_arb_rust::web;
+use serde_json::json;
 use tower::ServiceExt;
 
 fn test_config(db: &std::path::Path) -> Config {
@@ -37,6 +38,29 @@ async fn json_get(app: axum::Router, path: &str) -> (StatusCode, serde_json::Val
     (status, value)
 }
 
+async fn json_send(
+    app: axum::Router,
+    method: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
 #[tokio::test]
 async fn health_and_state_return_json() {
     let dir = tempfile::tempdir().unwrap();
@@ -54,6 +78,8 @@ async fn health_and_state_return_json() {
     assert_eq!(status, StatusCode::OK);
     assert!(dash["portfolio"]["exchanges"].as_array().unwrap().len() == 4);
     assert!(dash["fee_mode"].as_str().is_some());
+    assert!(dash["settings"]["trade_size_jpy"].as_f64().is_some());
+    assert!(dash.get("pause_reason").is_some());
 
     let (status, _) = json_get(app.clone(), "/api/opportunities").await;
     assert_eq!(status, StatusCode::OK);
@@ -61,10 +87,15 @@ async fn health_and_state_return_json() {
     assert_eq!(status, StatusCode::OK);
 
     let html = app
+        .clone()
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(html.status(), StatusCode::OK);
+    let html_bytes = html.into_body().collect().await.unwrap().to_bytes();
+    let html_text = String::from_utf8_lossy(&html_bytes);
+    assert!(html_text.contains("Live Controls"));
+    assert!(html_text.contains("Pause Paper"));
 }
 
 #[tokio::test]
@@ -84,4 +115,122 @@ async fn paper_reset_ok() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn settings_get_put_reset_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("settings-api.sqlite");
+    let state = AppState::new(test_config(&db)).unwrap();
+    let app = web::router(state.clone());
+
+    let (status, body) = json_get(app.clone(), "/api/settings").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["settings"]["trade_size_jpy"], 50_000.0);
+    assert_eq!(body["defaults"]["cooldown_ms"], 2_500);
+    assert!(body["pause_reason"].is_null());
+
+    let (status, saved) = json_send(
+        app.clone(),
+        "PUT",
+        "/api/settings",
+        json!({
+            "trade_size_jpy": 75_000.0,
+            "min_net_bps": 2.5,
+            "fee_mode": "MakerTaker",
+            "binance_bnb_discount": true,
+            "cooldown_ms": 1_000,
+            "stale_secs": 8,
+            "paper_paused": false,
+            "daily_max_loss_jpy": 15_000.0,
+            "start_jpy_per_exchange": 400_000.0,
+            "start_coin_jpy_per_exchange": 350_000.0
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["settings"]["trade_size_jpy"], 75_000.0);
+    assert_eq!(saved["settings"]["fee_mode"], "MakerTaker");
+    assert_eq!(state.settings().trade_size_jpy, 75_000.0);
+
+    let (status, posted) = json_send(
+        app.clone(),
+        "POST",
+        "/api/settings",
+        json!({ "min_net_bps": 4.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(posted["settings"]["min_net_bps"], 4.0);
+    assert_eq!(posted["settings"]["trade_size_jpy"], 75_000.0);
+
+    let (status, bad) = json_send(
+        app.clone(),
+        "PUT",
+        "/api/settings",
+        json!({ "trade_size_jpy": 10.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad["ok"], false);
+    assert!(bad["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["field"] == "trade_size_jpy"));
+
+    let (status, bad_loss) = json_send(
+        app.clone(),
+        "PUT",
+        "/api/settings",
+        json!({ "daily_max_loss_jpy": 0.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad_loss["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["field"] == "daily_max_loss_jpy"));
+
+    let (status, fee) = json_send(
+        app.clone(),
+        "POST",
+        "/api/fee-mode",
+        json!({ "fee_mode": "TakerTaker" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fee["fee_mode"], "TakerTaker");
+    assert_eq!(state.fee_mode(), jp_arb_rust::types::FeeMode::TakerTaker);
+
+    let (status, reset) = json_send(app.clone(), "POST", "/api/settings/reset", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reset["settings"]["trade_size_jpy"], 50_000.0);
+    assert_eq!(reset["settings"]["fee_mode"], "TakerTaker");
+
+    drop(app);
+    drop(state);
+    let reopened = AppState::new(test_config(&db)).unwrap();
+    assert_eq!(reopened.settings().trade_size_jpy, 50_000.0);
+}
+
+#[tokio::test]
+async fn fee_mode_persists_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fee-persist.sqlite");
+    {
+        let state = AppState::new(test_config(&db)).unwrap();
+        let app = web::router(state);
+        let (status, _) = json_send(
+            app,
+            "POST",
+            "/api/fee-mode",
+            json!({ "fee_mode": "MakerTaker" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let state = AppState::new(test_config(&db)).unwrap();
+    assert_eq!(state.fee_mode(), jp_arb_rust::types::FeeMode::MakerTaker);
 }

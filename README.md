@@ -11,7 +11,7 @@ Phase 2 adds **authenticated** balance polling and optional live IOC/market exec
 ### Linux / macOS
 
 ```bash
-# Live public feeds (needs outbound HTTPS/WSS) — paper only
+# Live public feeds (needs outbound HTTPS/WSS)
 cargo run --release
 
 # Offline deterministic demo (always works, even without exchange reachability)
@@ -30,9 +30,6 @@ Open [http://localhost:8080](http://localhost:8080).
 cargo run --release
 # or
 cargo run --release -- --demo
-# or
-copy .env.example .env
-cargo run --release -- --live
 ```
 
 Then open [http://localhost:8080](http://localhost:8080).
@@ -51,10 +48,16 @@ Requires **Rust 1.85+** (`rustc --version`). SQLite is compiled in (`rusqlite` +
 | `--db-path` | `jp-arb.sqlite` | Opportunity / trade / snapshot / live-execution history |
 | `--binance-bnb-discount` | off | Use Binance 0.075% instead of 0.100% |
 | `--fee-mode` | `TakerTaker` | `TakerTaker` or `MakerTaker` |
+| `--cooldown-ms` | `2500` | Per-route paper-trade cooldown |
+| `--stale-secs` | `10` | Drop books older than this many seconds |
+| `--start-jpy-per-exchange` | `500000` | Starting paper JPY cash per venue |
+| `--start-coin-jpy-per-exchange` | `500000` | Starting paper coin value per venue |
 
 ```bash
 cargo run --release -- --demo --port 8080 --trade-size-jpy 50000 --min-net-bps 0 --db-path jp-arb.sqlite
 ```
+
+Runtime flags seed the process. After the first start, the Command Deck **Live Controls** persist in SQLite and hot-reload without a restart. An explicit CLI flag on a later start still overrides that one field and is written back, leaving the other persisted values intact.
 
 ## Credentials (env only)
 
@@ -75,8 +78,21 @@ Authenticated balance polling starts when a venue's keys are present. Live order
 - Cross-exchange **Buy(ExA) → Sell(ExB)** matrix, colour-coded after fees.
 - Paper portfolio pre-funded with virtual JPY + coin on every venue.
 - Command Deck UI served by Axum, with `/ws` snapshots every ~300 ms.
-- REST: `/api/state`, `/api/opportunities`, `/api/trades`, `/api/health`, `POST /api/paper/reset`.
-- Live: `POST /api/live/arm`, `POST /api/live/disarm`, `POST /api/live/kill`, `GET /api/live/orders`, `POST /api/live/sync-balances`, `GET/POST /api/settings`.
+- Live **Settings** drawer and **Pause / Resume Paper** kill switch. Trade size, hurdle, fee mode, BNB discount, cooldown, staleness, daily max-loss cap, and paper start capital apply immediately and survive restarts.
+- REST: `/api/state`, `/api/opportunities`, `/api/trades`, `/api/health`, `POST /api/paper/reset`, `GET/PUT/POST /api/settings`, `POST /api/settings/reset`, `POST /api/paper/pause`.
+- Live: `POST /api/live/arm`, `POST /api/live/disarm`, `POST /api/live/kill`, `GET /api/live/orders`, `POST /api/live/sync-balances`.
+
+## Live controls
+
+Open the dashboard and click **Settings**. The slide-over is grouped into:
+
+| Section | Controls |
+| --- | --- |
+| Execution | Trade size ¥, min net spread (bps), fee mode, Binance BNB 25% discount |
+| Timing & Safety | Paper pause/resume, daily max loss cap ¥, max trade ¥, max consecutive errors, cooldown ms, stale book timeout |
+| Paper Capital | Starting JPY / exchange and starting coin value / exchange (applied on **Reset paper**) |
+
+**Apply & Save** validates in the browser and on the server, writes `runtime_settings` in SQLite, and broadcasts the new values over `/ws` so every open tab stays in sync. If today's realized paper P&L (JST calendar day) falls to `-daily_max_loss_jpy` or below, the engine pauses paper trading, persists the pause, and shows the `pause_reason` on the Command Deck.
 
 ## Architecture
 
@@ -85,8 +101,6 @@ exchanges/*  --books-->  BookSink (RwLock)
                             |
                          arb scanner  --opps-->  paper trader
                             |                       |
-                            +---- live executor (only when ARMED)
-                            |
                          SQLite <-------------------+
                             |
                       dashboard snapshot --broadcast--> /ws + /api/state
@@ -95,20 +109,20 @@ exchanges/*  --books-->  BookSink (RwLock)
 | Path | Role |
 | --- | --- |
 | `src/config.rs` | CLI + fee schedule |
-| `src/credentials.rs` | Env-only API keys |
+| `src/settings.rs` | Live runtime controls + validation |
 | `src/types.rs` | Domain types |
 | `src/orderbook.rs` | Sorted books + VWAP fills |
 | `src/exchanges/` | Venue feeds + `--demo` |
+| `src/credentials.rs` | Env-only API keys |
 | `src/execution/` | HMAC-signed private REST + mock venue |
-| `src/arb.rs` | Route scanner + 10s staleness guard |
+| `src/arb.rs` | Route scanner + live staleness guard |
 | `src/paper.rs` | Pre-funded inventory simulator |
 | `src/live.rs` | Double-lock arming, kill switch, leg-risk |
-| `src/settings.rs` | Runtime settings + SQLite persistence |
-| `src/storage.rs` | SQLite history (`live_executions` audit trail) |
-| `src/engine.rs` | Tokio tasks |
+| `src/storage.rs` | SQLite history + persisted runtime settings + `live_executions` |
+| `src/engine.rs` | Tokio tasks + hot-reload |
 | `src/web/` | Axum + embedded Command Deck |
 
-Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechanics, HMAC signing, and the Rust concurrency model.
+Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechanics and the Rust concurrency model.
 
 ## Public endpoints (no keys)
 
@@ -123,7 +137,7 @@ Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) for the arbitrage mechan
 
 **Without `--live`, this process never submits an order.** Even with `--live`, it boots in **PAPER MODE / DISARMED**. Arming requires typing `ARM_LIVE` in the Command Deck (or `POST /api/live/arm` with `{ "confirm": "ARM_LIVE" }`) and at least two venues with keys. `live_armed` is never restored across restarts.
 
-The red **KILL SWITCH** immediately disarms, records a reason, and best-effort cancels tracked open orders. An unhedged leg (one side filled, the other failed or timed out), `max_consecutive_errors` exchange failures, or a breach of `daily_max_loss_jpy` also auto-disarms and raises a loud banner. Live clip size is checked against `max_trade_jpy` (default ¥50,000).
+The red **KILL SWITCH** immediately disarms, records a reason, and best-effort cancels tracked open orders. An unhedged leg, `max_consecutive_errors` exchange failures, or a breach of `daily_max_loss_jpy` also auto-disarms and raises a loud banner. Live clip size is checked against `max_trade_jpy` (default ¥50,000).
 
 This is real-money software. Cross-exchange arb still carries inventory, operational, latency, and venue risk. Partial fills can leave you long or short a coin. Use trade-only API keys, IP allow-lists, and size you can afford to lose. Spreads on screen are research output, not trade advice. Do not treat paper P&L as a forecast.
 

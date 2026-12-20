@@ -280,7 +280,10 @@ async fn daily_max_loss_auto_disarms() {
     let state = AppState::with_live(test_config(&db, true), creds, venues).unwrap();
     state.live().arm(ARM_CONFIRM_TOKEN).unwrap();
     state.live().set_live_pnl(-50_000.0);
-    let settings = RuntimeSettings::default();
+    let settings = RuntimeSettings {
+        daily_max_loss_jpy: Some(50_000.0),
+        ..RuntimeSettings::default()
+    };
     state.live().check_daily_loss(&settings);
     assert!(!state.live().is_armed());
     assert!(state
