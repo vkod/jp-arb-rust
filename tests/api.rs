@@ -96,6 +96,18 @@ async fn health_and_state_return_json() {
     let html_text = String::from_utf8_lossy(&html_bytes);
     assert!(html_text.contains("Live Controls"));
     assert!(html_text.contains("Pause Paper"));
+    assert!(html_text.contains("m3_ui_lang") || html_text.contains("/i18n.js"));
+
+    let i18n = app
+        .clone()
+        .oneshot(Request::builder().uri("/i18n.js").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(i18n.status(), StatusCode::OK);
+    let i18n_bytes = i18n.into_body().collect().await.unwrap().to_bytes();
+    let i18n_text = String::from_utf8_lossy(&i18n_bytes);
+    assert!(i18n_text.contains("ペーパーモード"));
+    assert!(i18n_text.contains("片足約定"));
 }
 
 #[tokio::test]

@@ -77,7 +77,7 @@ Authenticated balance polling starts when a venue's keys are present. Live order
 - Live L2 books for `BTC/JPY`, `ETH/JPY`, `XRP/JPY`, `SOL/JPY`, `DOGE/JPY` on Binance Japan, GMO Coin, bitbank, and Coincheck.
 - Cross-exchange **Buy(ExA) → Sell(ExB)** matrix, colour-coded after fees.
 - Paper portfolio pre-funded with virtual JPY + coin on every venue.
-- Command Deck UI served by Axum, with `/ws` snapshots every ~300 ms.
+- Command Deck UI served by Axum, with `/ws` snapshots every ~300 ms. Japanese UI loads automatically when the browser's first preferred language is Japanese (`?lang=ja` / `?lang=en` or the EN / 日本語 toggle also work).
 - Live **Settings** drawer and **Pause / Resume Paper** kill switch. Trade size, hurdle, fee mode, BNB discount, cooldown, staleness, daily max-loss cap, and paper start capital apply immediately and survive restarts.
 - REST: `/api/state`, `/api/opportunities`, `/api/trades`, `/api/health`, `POST /api/paper/reset`, `GET/PUT/POST /api/settings`, `POST /api/settings/reset`, `POST /api/paper/pause`.
 - Live: `POST /api/live/arm`, `POST /api/live/disarm`, `POST /api/live/kill`, `GET /api/live/orders`, `POST /api/live/sync-balances`.
