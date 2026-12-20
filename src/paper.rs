@@ -14,11 +14,12 @@
 //! * records realized P&L as `sell_cash_in - buy_cash_out`,
 //! * flags a venue when inventory can no longer support the next clip.
 
-use crate::config::{buy_cash_out, sell_cash_in, Config};
+use crate::config::{buy_cash_out, sell_cash_in};
+use crate::settings::RuntimeSettings;
 use crate::types::{
     CoinBalance, Exchange, ExchangeBalances, Pair, PaperTrade, PortfolioSnapshot, SpreadOpportunity,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use std::collections::HashMap;
 use uuid_lite::new_id;
 
@@ -34,18 +35,18 @@ pub struct PaperEngine {
     win_count: u64,
     trades: Vec<PaperTrade>,
     cooldowns: HashMap<String, DateTime<Utc>>,
-    cooldown: Duration,
-    min_net_pct: f64,
     start_coin_jpy: f64,
+    daily_realized_pnl_jpy: f64,
+    daily_date_jst: Option<NaiveDate>,
 }
 
 impl PaperEngine {
     /// Build a flat book. Call [`PaperEngine::seed_inventory`] once marks exist.
-    pub fn new(config: &Config) -> Self {
+    pub fn new(settings: &RuntimeSettings) -> Self {
         let mut jpy = HashMap::new();
         let mut coins = HashMap::new();
         for ex in Exchange::ALL {
-            jpy.insert(ex, config.start_jpy_per_exchange);
+            jpy.insert(ex, settings.start_jpy_per_exchange);
             for pair in Pair::ALL {
                 coins.insert((ex, pair), 0.0);
             }
@@ -60,9 +61,9 @@ impl PaperEngine {
             win_count: 0,
             trades: Vec::new(),
             cooldowns: HashMap::new(),
-            cooldown: Duration::milliseconds(config.cooldown_ms as i64),
-            min_net_pct: config.min_net_pct(),
-            start_coin_jpy: config.start_coin_jpy_per_exchange,
+            start_coin_jpy: settings.start_coin_jpy_per_exchange,
+            daily_realized_pnl_jpy: 0.0,
+            daily_date_jst: None,
         }
     }
 
@@ -88,8 +89,8 @@ impl PaperEngine {
     }
 
     /// Reset balances, P&L, trades, and cooldowns, then re-seed from `marks`.
-    pub fn reset(&mut self, config: &Config, marks: &HashMap<Pair, f64>) {
-        *self = Self::new(config);
+    pub fn reset(&mut self, settings: &RuntimeSettings, marks: &HashMap<Pair, f64>) {
+        *self = Self::new(settings);
         self.seed_inventory(marks);
     }
 
@@ -103,29 +104,35 @@ impl PaperEngine {
     }
 
     /// Attempt to paper-trade `opp`. Returns the fill when executed.
+    ///
+    /// Pause, cooldown, hurdle, and fees are read from live `settings`.
     pub fn try_execute(
         &mut self,
         opp: &SpreadOpportunity,
-        config: &Config,
+        settings: &RuntimeSettings,
         now: DateTime<Utc>,
     ) -> Option<PaperTrade> {
+        if settings.paper_paused {
+            return None;
+        }
         if !opp.depth_ok {
             return None;
         }
-        if opp.net_pct + 1e-12 < self.min_net_pct {
+        if opp.net_pct + 1e-12 < settings.min_net_pct() {
             return None;
         }
+        let cooldown = Duration::milliseconds(settings.cooldown_ms as i64);
         let key = opp.route_key();
         if let Some(last) = self.cooldowns.get(&key) {
-            if now.signed_duration_since(*last) < self.cooldown {
+            if now.signed_duration_since(*last) < cooldown {
                 return None;
             }
         }
 
-        let buy_fee = config
+        let buy_fee = settings
             .fees(opp.buy_exchange, opp.pair)
             .buy_fee(opp.fee_mode);
-        let sell_fee = config
+        let sell_fee = settings
             .fees(opp.sell_exchange, opp.pair)
             .sell_fee(opp.fee_mode);
         let buy_notional = opp.buy_vwap * opp.qty;
@@ -152,6 +159,8 @@ impl PaperEngine {
 
         let pnl = cash_in - cash_out;
         self.realized_pnl_jpy += pnl;
+        self.roll_daily(now);
+        self.daily_realized_pnl_jpy += pnl;
         self.fill_count += 1;
         if pnl > 0.0 {
             self.win_count += 1;
@@ -253,16 +262,49 @@ impl PaperEngine {
         self.realized_pnl_jpy
     }
 
+    /// Realized paper P&L for the current JST calendar day.
+    pub fn daily_realized_pnl_jpy(&mut self, now: DateTime<Utc>) -> f64 {
+        self.roll_daily(now);
+        self.daily_realized_pnl_jpy
+    }
+
+    /// `true` when today's realized P&L is at or below `-cap`.
+    pub fn daily_loss_breached(&mut self, cap: f64, now: DateTime<Utc>) -> bool {
+        self.daily_realized_pnl_jpy(now) <= -cap
+    }
+
+    fn roll_daily(&mut self, now: DateTime<Utc>) {
+        let today = jst_date(now);
+        if self.daily_date_jst != Some(today) {
+            self.daily_date_jst = Some(today);
+            self.daily_realized_pnl_jpy = 0.0;
+        }
+    }
+
     /// Conservation identity used by tests: cash + marked coin − start equity
     /// equals realized P&L when marks are unchanged.
     pub fn marked_pnl_jpy(&self) -> f64 {
         self.equity_jpy() - self.start_equity_jpy
     }
+}
 
-    /// Minimum net spread (percent) required to fire a paper trade.
-    pub fn min_net_pct(&self) -> f64 {
-        self.min_net_pct
-    }
+/// JST calendar date used for the daily max-loss window.
+pub fn jst_date(now: DateTime<Utc>) -> NaiveDate {
+    let jst = FixedOffset::east_opt(9 * 3600).expect("JST offset");
+    now.with_timezone(&jst).date_naive()
+}
+
+/// Human-readable pause reason when the daily loss cap trips.
+pub fn daily_max_loss_reason(daily_pnl: f64, cap: f64) -> String {
+    format!(
+        "Daily max loss reached: today's realized paper P&L ¥{:.0} is at or below −¥{:.0}",
+        daily_pnl, cap
+    )
+}
+
+/// Pause reason for a manual operator kill switch.
+pub fn manual_pause_reason() -> String {
+    "Paused by operator".into()
 }
 
 /// Tiny unique-id helper so we do not pull the `uuid` crate.
@@ -319,31 +361,17 @@ pub fn marks_from_books(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
     use crate::types::{FeeMode, SpreadOpportunity};
 
-    fn cfg() -> Config {
-        Config {
-            port: 8080,
-            bind: "127.0.0.1".into(),
-            trade_size_jpy: 50_000.0,
-            min_net_bps: 0.0,
-            demo: true,
-            db_path: "test.sqlite".into(),
-            start_jpy_per_exchange: 500_000.0,
-            start_coin_jpy_per_exchange: 500_000.0,
-            binance_bnb_discount: false,
-            fee_mode: "TakerTaker".into(),
-            stale_secs: 10,
-            cooldown_ms: 2_500,
-        }
+    fn cfg() -> RuntimeSettings {
+        RuntimeSettings::default()
     }
 
-    fn seeded() -> (PaperEngine, Config) {
-        let config = cfg();
-        let mut paper = PaperEngine::new(&config);
+    fn seeded() -> (PaperEngine, RuntimeSettings) {
+        let settings = cfg();
+        let mut paper = PaperEngine::new(&settings);
         paper.seed_inventory(&fallback_marks());
-        (paper, config)
+        (paper, settings)
     }
 
     fn opp(now: DateTime<Utc>, net_pct: f64) -> SpreadOpportunity {
@@ -367,10 +395,10 @@ mod tests {
 
     #[test]
     fn profitable_fill_updates_balances_and_pnl() {
-        let (mut paper, config) = seeded();
+        let (mut paper, settings) = seeded();
         let start_eq = paper.equity_jpy();
         let now = Utc::now();
-        let trade = paper.try_execute(&opp(now, 0.30), &config, now).unwrap();
+        let trade = paper.try_execute(&opp(now, 0.30), &settings, now).unwrap();
         assert!(trade.pnl_jpy > 0.0);
         assert_eq!(paper.trades().len(), 1);
         // Marks unchanged ⇒ marked P&L ≈ realized P&L.
@@ -381,39 +409,103 @@ mod tests {
 
     #[test]
     fn cooldown_blocks_duplicate_tick() {
-        let (mut paper, config) = seeded();
+        let (mut paper, settings) = seeded();
         let now = Utc::now();
-        assert!(paper.try_execute(&opp(now, 0.30), &config, now).is_some());
+        assert!(paper.try_execute(&opp(now, 0.30), &settings, now).is_some());
         assert!(paper
-            .try_execute(&opp(now, 0.30), &config, now + Duration::milliseconds(100))
+            .try_execute(
+                &opp(now, 0.30),
+                &settings,
+                now + Duration::milliseconds(100)
+            )
             .is_none());
         assert!(paper
             .try_execute(
                 &opp(now, 0.30),
-                &config,
+                &settings,
                 now + Duration::milliseconds(3_000)
             )
             .is_some());
     }
 
     #[test]
-    fn below_hurdle_does_not_trade() {
-        let (mut paper, config) = seeded();
+    fn live_cooldown_hot_reload() {
+        let (mut paper, mut settings) = seeded();
         let now = Utc::now();
-        assert!(paper.try_execute(&opp(now, -0.01), &config, now).is_none());
+        settings.cooldown_ms = 10_000;
+        assert!(paper.try_execute(&opp(now, 0.30), &settings, now).is_some());
+        settings.cooldown_ms = 50;
+        assert!(paper
+            .try_execute(
+                &opp(now, 0.30),
+                &settings,
+                now + Duration::milliseconds(100)
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn below_hurdle_does_not_trade() {
+        let (mut paper, settings) = seeded();
+        let now = Utc::now();
+        assert!(paper
+            .try_execute(&opp(now, -0.01), &settings, now)
+            .is_none());
         assert!(paper.trades().is_empty());
     }
 
     #[test]
-    fn reset_restores_start_equity() {
-        let (mut paper, config) = seeded();
-        let start = paper.snapshot(config.trade_size_jpy).start_equity_jpy;
+    fn live_min_net_bps_hot_reload() {
+        let (mut paper, mut settings) = seeded();
         let now = Utc::now();
-        paper.try_execute(&opp(now, 0.30), &config, now);
-        paper.reset(&config, &fallback_marks());
-        let snap = paper.snapshot(config.trade_size_jpy);
+        settings.min_net_bps = 50.0; // 0.50%
+        assert!(paper.try_execute(&opp(now, 0.30), &settings, now).is_none());
+        settings.min_net_bps = 0.0;
+        assert!(paper.try_execute(&opp(now, 0.30), &settings, now).is_some());
+    }
+
+    #[test]
+    fn paper_paused_blocks_fills() {
+        let (mut paper, mut settings) = seeded();
+        let now = Utc::now();
+        settings.paper_paused = true;
+        assert!(paper.try_execute(&opp(now, 0.30), &settings, now).is_none());
+        settings.paper_paused = false;
+        assert!(paper.try_execute(&opp(now, 0.30), &settings, now).is_some());
+    }
+
+    #[test]
+    fn daily_pnl_tracks_jst_day() {
+        let (mut paper, settings) = seeded();
+        let now = Utc::now();
+        paper.try_execute(&opp(now, 0.30), &settings, now).unwrap();
+        let daily = paper.daily_realized_pnl_jpy(now);
+        assert!(daily > 0.0);
+        assert!((daily - paper.realized_pnl_jpy()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reset_restores_start_equity() {
+        let (mut paper, settings) = seeded();
+        let start = paper.snapshot(settings.trade_size_jpy).start_equity_jpy;
+        let now = Utc::now();
+        paper.try_execute(&opp(now, 0.30), &settings, now);
+        paper.reset(&settings, &fallback_marks());
+        let snap = paper.snapshot(settings.trade_size_jpy);
         assert!((snap.equity_jpy - start).abs() < 1.0);
         assert_eq!(snap.fill_count, 0);
         assert!((snap.realized_pnl_jpy).abs() < 1e-9);
+        assert!((paper.daily_realized_pnl_jpy(Utc::now())).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reset_uses_live_start_capital() {
+        let (mut paper, mut settings) = seeded();
+        settings.start_jpy_per_exchange = 200_000.0;
+        settings.start_coin_jpy_per_exchange = 100_000.0;
+        paper.reset(&settings, &fallback_marks());
+        let snap = paper.snapshot(settings.trade_size_jpy);
+        let jpy: f64 = snap.exchanges.iter().map(|e| e.jpy).sum();
+        assert!((jpy - 800_000.0).abs() < 1.0);
     }
 }

@@ -16,6 +16,7 @@
 //! | Module | Role |
 //! | --- | --- |
 //! | [`config`] | CLI flags and the per-exchange fee schedule |
+//! | [`settings`] | Live runtime controls persisted in SQLite |
 //! | [`types`] | Shared domain types (`Exchange`, `Pair`, `OrderBook`, …) |
 //! | [`orderbook`] | Sorted books plus depth-aware VWAP fills |
 //! | [`exchanges`] | Live WebSocket feeds and the offline `--demo` generator |
@@ -31,9 +32,11 @@ pub mod engine;
 pub mod exchanges;
 pub mod orderbook;
 pub mod paper;
+pub mod settings;
 pub mod storage;
 pub mod types;
 pub mod web;
 
 pub use config::Config;
 pub use engine::Engine;
+pub use settings::RuntimeSettings;

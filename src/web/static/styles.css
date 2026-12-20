@@ -15,6 +15,17 @@ body{
 .spacer{flex:1}
 .clock{color:#94A3B8;font-size:12px}
 .clock b{color:#E2E8F0}
+.kill{padding:7px 12px;border-radius:8px;font-size:12px;font-weight:800;letter-spacing:.3px;border:1px solid #10B981;background:#064E3B;color:#6EE7B7;cursor:pointer}
+.kill.paused{border-color:#F59E0B;background:#451A03;color:#FCD34D}
+.kill.auto{border-color:#F43F5E;background:#3B0D1A;color:#FDA4AF}
+.kill.compact{padding:6px 10px}
+.settings-btn{position:relative;padding:7px 12px;font-size:12px}
+.pause-badge{margin-left:6px;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;letter-spacing:.4px;background:#451A03;color:#FCD34D;border:1px solid #D97706}
+.pause-badge.auto{background:#3B0D1A;color:#FDA4AF;border-color:#9F1239}
+.hidden{display:none !important}
+.pause-banner{display:flex;gap:10px;align-items:center;padding:8px 22px;background:#451A03;border-bottom:1px solid #D97706;color:#FCD34D;font-size:12.5px}
+.pause-banner.auto{background:#3B0D1A;border-bottom-color:#9F1239;color:#FDA4AF}
+.pause-banner b{font-weight:800}
 .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;padding:14px 22px 12px}
 .kpi{background:#111A2E;border:1px solid #1E293B;border-left:5px solid #64748B;border-radius:10px;padding:12px 16px 11px}
 .kpi .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.9px;color:#94A3B8;font-weight:700}
@@ -37,6 +48,7 @@ body{
 .tab.on{background:#4F46E5;color:#fff}
 .btn{padding:4px 10px;border-radius:6px;font-size:11px;font-weight:700;background:#1E293B;color:#CBD5E1;border:1px solid #334155;cursor:pointer}
 .btn:hover{border-color:#64748B}
+.btn.primary{background:#4F46E5;border-color:#6366F1;color:#fff}
 .legend{display:flex;gap:14px;white-space:nowrap;padding:8px 14px;font-size:11.5px;color:#CBD5E1;border-bottom:1px solid #1E293B;flex-wrap:wrap}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
 .matrix-wrap{overflow:auto}
@@ -99,9 +111,38 @@ table.mx td.rh small{display:block;color:#94A3B8;font-weight:500;font-size:10.5p
 .sep{width:1px;height:26px;background:#1E293B;margin:0 4px}
 .stat{font-size:12px;color:#94A3B8}
 .stat b{color:#E2E8F0}
+.drawer-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.55);z-index:20}
+.drawer{position:fixed;top:0;right:0;width:min(420px,100vw);height:100vh;background:#0F172A;border-left:1px solid #1E293B;z-index:21;transform:translateX(104%);transition:transform .18s ease;display:flex;flex-direction:column;box-shadow:-16px 0 40px rgba(0,0,0,.35)}
+.drawer.open{transform:translateX(0)}
+.drawer-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;padding:16px 18px 12px;border-bottom:1px solid #1E293B}
+.drawer-head h2{font-size:16px;font-weight:800}
+.drawer-head p{color:#94A3B8;font-size:12px;margin-top:4px}
+#settings-form{overflow:auto;padding:14px 16px 22px;display:flex;flex-direction:column;gap:12px}
+.ctrl{border:1px solid #1E293B;border-radius:10px;padding:12px;background:#111A2E;border-left:4px solid #64748B}
+.ctrl.exec{border-left-color:#6366F1}
+.ctrl.safety{border-left-color:#F59E0B}
+.ctrl.capital{border-left-color:#22D3EE}
+.ctrl h3{font-size:12px;text-transform:uppercase;letter-spacing:.8px;margin-bottom:10px}
+.ctrl.exec h3{color:#A5B4FC}
+.ctrl.safety h3{color:#FBBF24}
+.ctrl.capital h3{color:#67E8F9}
+.ctrl label,.ctrl .field{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:700;color:#CBD5E1;margin-bottom:10px}
+.ctrl input[type=number]{background:#0B1120;border:1px solid #334155;border-radius:7px;color:#E2E8F0;padding:7px 9px;font:inherit}
+.ctrl input[type=number]:focus{outline:none;border-color:#6366F1}
+.ctrl .check{flex-direction:row;align-items:center;gap:8px;font-weight:600}
+.ctrl .hint,.ctrl .note{font-weight:500;color:#94A3B8;font-size:11px}
+.ctrl .err{min-height:14px;color:#FB7185;font-weight:600;font-size:11px}
+.drawer-actions{display:flex;gap:8px}
+.form-status{min-height:16px;font-size:12px;color:#94A3B8}
+.form-status.bad{color:#FB7185}
+.toast{position:fixed;right:18px;bottom:70px;z-index:30;background:#064E3B;border:1px solid #10B981;color:#6EE7B7;padding:10px 14px;border-radius:8px;font-weight:800;box-shadow:0 8px 24px rgba(0,0,0,.35)}
 @media (max-width: 1100px){
   html,body{height:auto;overflow:auto}
   body{height:auto;min-height:100vh}
   .kpis,.main,.bgrid{grid-template-columns:1fr}
   .logo small{display:none}
+  .top{flex-wrap:wrap;height:auto;padding:10px 16px}
+  .matrix-wrap,.feed-scroll{overflow-x:auto}
+  .exrow{grid-template-columns:1fr;gap:4px}
+  .exrow .amt{text-align:left}
 }
