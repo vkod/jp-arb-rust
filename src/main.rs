@@ -1,0 +1,40 @@
+//! Binary entry point: parse CLI flags, start the engine, serve the dashboard.
+//!
+//! One compiled binary owns market-data tasks, the paper trader, SQLite, and
+//! the Command Deck HTTP/WebSocket server. Open `http://localhost:8080`.
+
+use anyhow::Result;
+use clap::Parser;
+use jp_arb_rust::config::Config;
+use jp_arb_rust::engine::{AppState, Engine};
+use jp_arb_rust::web;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // rustls 0.23 requires a process-wide crypto provider before any TLS socket.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let config = Config::parse();
+    info!(
+        port = config.port,
+        demo = config.demo,
+        trade_size_jpy = config.trade_size_jpy,
+        db = %config.db_path.display(),
+        "starting jp-arb-rust Phase 1 (paper only)"
+    );
+
+    let state = AppState::new(config)?;
+    let engine = Engine::new(state.clone());
+    engine.spawn();
+    state.note_task(); // axum accept loop
+
+    web::serve(state).await
+}

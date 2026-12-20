@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arb Deck — Japan cross-exchange arbitrage</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="logo">
+      <div class="mark">¥</div>
+      Arb Deck
+      <small>Japan cross-exchange arbitrage · Rust engine</small>
+    </div>
+    <div class="pill" id="mode-pill"><span class="dot"></span><span id="mode-label">PAPER MODE · LIVE FEEDS</span></div>
+    <div class="spacer"></div>
+    <div class="clock">Snapshot <b id="clock">—</b> · uptime <b id="uptime">00:00:00</b></div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi amber">
+      <div class="lbl">Best Net Spread Now</div>
+      <div class="val mono" id="kpi-best">—</div>
+      <div class="sub" id="kpi-best-sub">waiting for books…</div>
+    </div>
+    <div class="kpi emerald">
+      <div class="lbl">Paper P&amp;L Today</div>
+      <div class="val mono" id="kpi-pnl">—</div>
+      <div class="sub" id="kpi-pnl-sub">simulated fills</div>
+    </div>
+    <div class="kpi indigo">
+      <div class="lbl">Active Feeds</div>
+      <div class="val mono" id="kpi-feeds">0 / 4</div>
+      <div class="sub">Binance Japan · GMO Coin · bitbank · Coincheck</div>
+    </div>
+    <div class="kpi cyan">
+      <div class="lbl">Engine Latency</div>
+      <div class="val mono" id="kpi-lat">—</div>
+      <div class="sub" id="kpi-lat-sub">median feed → decision</div>
+    </div>
+  </section>
+
+  <section class="main">
+    <div class="panel bar-indigo">
+      <div class="ph">
+        <h2>Live Cross-Exchange Spread Matrix</h2>
+        <span class="tag" id="matrix-tag">net of fees · row = buy, column = sell · VWAP depth</span>
+        <div class="right tabs" id="pair-tabs"></div>
+      </div>
+      <div class="legend">
+        <span><i style="background:#10B981"></i>Profitable (net &gt; 0)</span>
+        <span><i style="background:#F59E0B"></i>Near hurdle (net −0.05% to 0)</span>
+        <span><i style="background:#E11D48"></i>Below fees</span>
+      </div>
+      <div class="matrix-wrap">
+        <table class="mx" id="matrix"></table>
+      </div>
+      <div class="books">
+        <div class="bt" id="books-title">top of book · best bid / best ask</div>
+        <div class="bgrid" id="books"></div>
+      </div>
+    </div>
+
+    <div class="right-col">
+      <div class="panel bar-slate">
+        <div class="ph">
+          <h2>Paper-Trading Portfolio</h2>
+          <span class="tag">simulated balances · pre-funded on each exchange</span>
+          <div class="right">
+            <button class="btn" id="reset-btn" type="button">Reset paper</button>
+          </div>
+        </div>
+        <div class="bal">
+          <div class="total">
+            <span class="v mono" id="eq-total">—</span>
+            <span class="d mono" id="eq-delta">—</span>
+            <span class="eq-label">Total equity</span>
+          </div>
+          <div id="portfolio-rows"></div>
+          <div class="keys">
+            <span><i style="background:#6366F1"></i>JPY</span>
+            <span><i style="background:#F59E0B"></i>BTC</span>
+            <span><i style="background:#22D3EE"></i>ETH / alts</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel feed bar-slate">
+        <div class="ph">
+          <h2>Simulated Trades &amp; Opportunity Log</h2>
+          <div class="right">
+            <div class="tabs" id="fee-tabs">
+              <button class="tab on" data-mode="TakerTaker" type="button">Taker-Taker</button>
+              <button class="tab" data-mode="MakerTaker" type="button">Maker-Taker</button>
+            </div>
+            <span class="badge paper">PAPER</span>
+          </div>
+        </div>
+        <div class="feed-scroll">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Pair</th><th>Route</th><th class="r">Net</th><th class="r">Result</th></tr>
+            </thead>
+            <tbody id="log-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="bottom">
+    <div class="title">Rust Engine<br>Health</div>
+    <div id="feed-pills" class="feed-pills"></div>
+    <div class="sep"></div>
+    <div class="stat">WebSocket <b id="ws-stat">0/4 connected</b></div>
+    <div class="stat">Ticks <b class="mono" id="tick-stat">0/s</b></div>
+    <div class="sep"></div>
+    <div class="stat">Tokio tasks <b class="mono" id="task-stat">0</b></div>
+    <div class="stat">Workers <b class="mono" id="worker-stat">0</b></div>
+    <div class="stat">Reconnects <b class="mono" id="reconn-stat">0</b></div>
+    <div class="stat">Mem <b class="mono" id="mem-stat">0 MB</b></div>
+    <div class="spacer"></div>
+    <div class="stat" id="dash-ws">dashboard ws: connecting</div>
+  </footer>
+  <script src="/app.js"></script>
+</body>
+</html>

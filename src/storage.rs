@@ -1,0 +1,319 @@
+//! SQLite persistence for opportunities, paper trades, and spread snapshots.
+//!
+//! `rusqlite` is compiled with the `bundled` feature, so Windows and Linux
+//! builds do **not** need a system `libsqlite3`. The database file is local
+//! (`--db-path`); treat it as research history, not as a source of truth for
+//! live trading — Phase 1 never talks to a private exchange API.
+
+use crate::types::{FeeMode, PaperTrade, SpreadOpportunity};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+use rusqlite::{params, Connection};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Thread-safe SQLite handle. rusqlite connections are `Send` but not `Sync`.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    /// Open (or create) the database and apply the schema.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path.as_ref())
+            .with_context(|| format!("opening sqlite db {}", path.as_ref().display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            CREATE TABLE IF NOT EXISTS opportunities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                pair TEXT NOT NULL,
+                buy_exchange TEXT NOT NULL,
+                sell_exchange TEXT NOT NULL,
+                trade_size_jpy REAL NOT NULL,
+                qty REAL NOT NULL,
+                buy_vwap REAL NOT NULL,
+                sell_vwap REAL NOT NULL,
+                gross_pct REAL NOT NULL,
+                fee_pct REAL NOT NULL,
+                net_pct REAL NOT NULL,
+                net_jpy REAL NOT NULL,
+                fee_mode TEXT NOT NULL,
+                depth_ok INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS paper_trades (
+                id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                pair TEXT NOT NULL,
+                buy_exchange TEXT NOT NULL,
+                sell_exchange TEXT NOT NULL,
+                qty REAL NOT NULL,
+                buy_vwap REAL NOT NULL,
+                sell_vwap REAL NOT NULL,
+                buy_jpy REAL NOT NULL,
+                sell_jpy REAL NOT NULL,
+                pnl_jpy REAL NOT NULL,
+                net_pct REAL NOT NULL,
+                fee_mode TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS spread_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                pair TEXT NOT NULL,
+                buy_exchange TEXT NOT NULL,
+                sell_exchange TEXT NOT NULL,
+                gross_pct REAL NOT NULL,
+                net_pct REAL NOT NULL,
+                net_jpy REAL NOT NULL,
+                fee_mode TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_opp_ts ON opportunities(ts);
+            CREATE INDEX IF NOT EXISTS idx_trade_ts ON paper_trades(ts);
+            CREATE INDEX IF NOT EXISTS idx_snap_ts ON spread_snapshots(ts);
+            ",
+        )?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Persist a detected opportunity.
+    pub fn insert_opportunity(&self, opp: &SpreadOpportunity) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO opportunities (
+                ts, pair, buy_exchange, sell_exchange, trade_size_jpy, qty,
+                buy_vwap, sell_vwap, gross_pct, fee_pct, net_pct, net_jpy, fee_mode, depth_ok
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                opp.ts.to_rfc3339(),
+                opp.pair.as_str(),
+                opp.buy_exchange.display_name(),
+                opp.sell_exchange.display_name(),
+                opp.trade_size_jpy,
+                opp.qty,
+                opp.buy_vwap,
+                opp.sell_vwap,
+                opp.gross_pct,
+                opp.fee_pct,
+                opp.net_pct,
+                opp.net_jpy,
+                opp.fee_mode.as_str(),
+                opp.depth_ok as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persist a paper fill.
+    pub fn insert_trade(&self, trade: &PaperTrade) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO paper_trades (
+                id, ts, pair, buy_exchange, sell_exchange, qty, buy_vwap, sell_vwap,
+                buy_jpy, sell_jpy, pnl_jpy, net_pct, fee_mode
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                trade.id,
+                trade.ts.to_rfc3339(),
+                trade.pair.as_str(),
+                trade.buy_exchange.display_name(),
+                trade.sell_exchange.display_name(),
+                trade.qty,
+                trade.buy_vwap,
+                trade.sell_vwap,
+                trade.buy_jpy,
+                trade.sell_jpy,
+                trade.pnl_jpy,
+                trade.net_pct,
+                trade.fee_mode.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persist one matrix cell as a time-series snapshot.
+    pub fn insert_snapshot(&self, opp: &SpreadOpportunity) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO spread_snapshots (
+                ts, pair, buy_exchange, sell_exchange, gross_pct, net_pct, net_jpy, fee_mode
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                opp.ts.to_rfc3339(),
+                opp.pair.as_str(),
+                opp.buy_exchange.display_name(),
+                opp.sell_exchange.display_name(),
+                opp.gross_pct,
+                opp.net_pct,
+                opp.net_jpy,
+                opp.fee_mode.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load the most recent opportunities (newest first).
+    pub fn recent_opportunities(&self, limit: usize) -> Result<Vec<SpreadOpportunity>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT ts, pair, buy_exchange, sell_exchange, trade_size_jpy, qty,
+                    buy_vwap, sell_vwap, gross_pct, fee_pct, net_pct, net_jpy, fee_mode, depth_ok
+             FROM opportunities ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(SpreadOpportunity {
+                ts: parse_ts(&row.get::<_, String>(0)?),
+                pair: crate::types::Pair::parse_label(&row.get::<_, String>(1)?)
+                    .unwrap_or(crate::types::Pair::BtcJpy),
+                buy_exchange: row
+                    .get::<_, String>(2)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::BinanceJapan),
+                sell_exchange: row
+                    .get::<_, String>(3)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::GmoCoin),
+                trade_size_jpy: row.get(4)?,
+                qty: row.get(5)?,
+                buy_vwap: row.get(6)?,
+                sell_vwap: row.get(7)?,
+                gross_pct: row.get(8)?,
+                fee_pct: row.get(9)?,
+                net_pct: row.get(10)?,
+                net_jpy: row.get(11)?,
+                fee_mode: FeeMode::parse_label(&row.get::<_, String>(12)?)
+                    .unwrap_or(FeeMode::TakerTaker),
+                depth_ok: row.get::<_, i64>(13)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Load the most recent paper trades (newest first).
+    pub fn recent_trades(&self, limit: usize) -> Result<Vec<PaperTrade>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, pair, buy_exchange, sell_exchange, qty, buy_vwap, sell_vwap,
+                    buy_jpy, sell_jpy, pnl_jpy, net_pct, fee_mode
+             FROM paper_trades ORDER BY ts DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(PaperTrade {
+                id: row.get(0)?,
+                ts: parse_ts(&row.get::<_, String>(1)?),
+                pair: crate::types::Pair::parse_label(&row.get::<_, String>(2)?)
+                    .unwrap_or(crate::types::Pair::BtcJpy),
+                buy_exchange: row
+                    .get::<_, String>(3)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::BinanceJapan),
+                sell_exchange: row
+                    .get::<_, String>(4)?
+                    .parse()
+                    .unwrap_or(crate::types::Exchange::GmoCoin),
+                qty: row.get(5)?,
+                buy_vwap: row.get(6)?,
+                sell_vwap: row.get(7)?,
+                buy_jpy: row.get(8)?,
+                sell_jpy: row.get(9)?,
+                pnl_jpy: row.get(10)?,
+                net_pct: row.get(11)?,
+                fee_mode: FeeMode::parse_label(&row.get::<_, String>(12)?)
+                    .unwrap_or(FeeMode::TakerTaker),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Count rows in `spread_snapshots` (used by tests).
+    pub fn snapshot_count(&self) -> Result<i64> {
+        let conn = self.conn.lock();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM spread_snapshots", [], |r| r.get(0))?;
+        Ok(n)
+    }
+}
+
+fn parse_ts(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Exchange, Pair};
+
+    fn sample_opp() -> SpreadOpportunity {
+        SpreadOpportunity {
+            ts: Utc::now(),
+            pair: Pair::EthJpy,
+            buy_exchange: Exchange::GmoCoin,
+            sell_exchange: Exchange::Bitbank,
+            trade_size_jpy: 50_000.0,
+            qty: 0.2,
+            buy_vwap: 250_000.0,
+            sell_vwap: 250_400.0,
+            gross_pct: 0.16,
+            fee_pct: 0.15,
+            net_pct: 0.01,
+            net_jpy: 5.0,
+            fee_mode: FeeMode::TakerTaker,
+            depth_ok: true,
+        }
+    }
+
+    fn sample_trade() -> PaperTrade {
+        PaperTrade {
+            id: "pt-test-1".into(),
+            ts: Utc::now(),
+            pair: Pair::EthJpy,
+            buy_exchange: Exchange::GmoCoin,
+            sell_exchange: Exchange::Bitbank,
+            qty: 0.2,
+            buy_vwap: 250_000.0,
+            sell_vwap: 250_400.0,
+            buy_jpy: 50_025.0,
+            sell_jpy: 50_030.0,
+            pnl_jpy: 5.0,
+            net_pct: 0.01,
+            fee_mode: FeeMode::TakerTaker,
+        }
+    }
+
+    #[test]
+    fn sqlite_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roundtrip.sqlite");
+        let store = Store::open(&path).unwrap();
+        let opp = sample_opp();
+        let trade = sample_trade();
+        store.insert_opportunity(&opp).unwrap();
+        store.insert_trade(&trade).unwrap();
+        store.insert_snapshot(&opp).unwrap();
+
+        let opps = store.recent_opportunities(10).unwrap();
+        assert_eq!(opps.len(), 1);
+        assert_eq!(opps[0].pair, Pair::EthJpy);
+        assert!((opps[0].net_jpy - 5.0).abs() < 1e-9);
+
+        let trades = store.recent_trades(10).unwrap();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].id, "pt-test-1");
+        assert!((trades[0].pnl_jpy - 5.0).abs() < 1e-9);
+        assert_eq!(store.snapshot_count().unwrap(), 1);
+    }
+}
